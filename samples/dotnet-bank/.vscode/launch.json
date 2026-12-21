@@ -1,0 +1,34 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      // Run `dotnet build` first.
+      "name": "Run dotnet-bank",
+      "type": "coreclr",
+      "request": "launch",
+      "program": "${workspaceFolder}/bin/Debug/net10.0/DotnetBank.dll",
+      "cwd": "${workspaceFolder}",
+      "env": { "ASPNETCORE_URLS": "http://localhost:5099" }
+    },
+    {
+      "name": "Attach to running dotnet-bank",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickProcess}"
+    },
+    {
+      // App running in a container at /app; FlowLens also matches remote paths to local files by name if this is missing.
+      "name": "Attach to container (docker exec)",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "1",
+      "pipeTransport": {
+        "pipeProgram": "docker",
+        "pipeArgs": ["exec", "-i", "dotnet-bank"],
+        "debuggerPath": "/vsdbg/vsdbg",
+        "pipeCwd": "${workspaceFolder}"
+      },
+      "sourceFileMap": { "/app": "${workspaceFolder}" }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug tests",
+      "type": "go",
+      "request": "launch",
+      "mode": "test",
+      "program": "${workspaceFolder}"
+    },
+    {
+      // Start the app remotely/in a container with: dlv debug --headless --listen=:2345 --api-version=2 --accept-multiclient
+      "name": "Attach to remote Delve",
+      "type": "go",
+      "request": "attach",
+      "mode": "remote",
+      "host": "127.0.0.1",
+      "port": 2345,
+      "substitutePath": [{ "from": "${workspaceFolder}", "to": "/app" }]
+    },
+    {
+      "name": "Attach to local process",
+      "type": "go",
+      "request": "attach",
+      "mode": "local",
+      "processId": "${command:pickGoProcess}"
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import * as esbuild from 'esbuild';
+import { copyFileSync, mkdirSync } from 'node:fs';
 
 const watch = process.argv.includes('--watch');
 
@@ -13,6 +14,9 @@ const configs = [
   define: { 'process.env.NODE_ENV': watch ? '"development"' : '"production"' },
   logLevel: 'info',
 }));
+
+mkdirSync('dist', { recursive: true });
+copyFileSync('webview/host.html', 'dist/host.html');
 
 for (const config of configs) {
   if (watch) await (await esbuild.context(config)).watch();

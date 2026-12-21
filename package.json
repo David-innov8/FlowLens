@@ -4,7 +4,20 @@
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
   "version": "0.0.1",
   "publisher": "frenzy",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/David-innov8/FlowLens.git"
+  },
+  "keywords": [
+    "call graph",
+    "flow",
+    "debugger",
+    "opentelemetry",
+    "csharp",
+    "go",
+    "diagram"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -18,35 +31,71 @@
       {
         "command": "flowlens.showFlow",
         "title": "FlowLens: Show Flow From Here"
+      },
+      {
+        "command": "flowlens.showEntryPoints",
+        "title": "FlowLens: Show Entry Points"
+      },
+      {
+        "command": "flowlens.startRecording",
+        "title": "FlowLens: Start Recording Requests (OpenTelemetry)"
+      },
+      {
+        "command": "flowlens.stopRecording",
+        "title": "FlowLens: Stop Recording"
+      },
+      {
+        "command": "flowlens.showRecording",
+        "title": "FlowLens: Show Recorded Request"
+      },
+      {
+        "command": "flowlens.openFlow",
+        "title": "FlowLens: Open Saved Flow"
       }
     ],
     "menus": {
       "editor/context": [
         {
           "command": "flowlens.showFlow",
-          "when": "editorLangId == csharp || editorLangId == go",
+          "when": "editorLangId =~ /^(csharp|go|typescript|typescriptreact|javascript|javascriptreact|python|java|kotlin|rust)$/",
           "group": "navigation"
         }
       ]
+    },
+    "configuration": {
+      "title": "FlowLens",
+      "properties": {
+        "flowlens.recording.port": {
+          "type": "number",
+          "default": 4318,
+          "description": "Port for the local OTLP/HTTP receiver used by \"Start Recording\". 4318 is the OpenTelemetry default."
+        }
+      }
     }
   },
   "scripts": {
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "package": "npx @vscode/vsce package --no-dependencies"
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies",
+    "publish:ovsx": "ovsx publish --no-dependencies"
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.5",
     "@xyflow/react": "^13.1.0",
+    "html-to-image": "^2.0.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/node": "^22.20.8",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
+    "ovsx": "^1.5.0",
     "typescript": "^7.1.2"
   }
 }

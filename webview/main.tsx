@@ -16,9 +16,10 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import dagre from '@dagrejs/dagre';
+import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
-import type { CallEdge, Frame, MethodNode, ToExtension, ToWebview } from '../src/types';
+import type { CallEdge, MethodNode, SavedFlow, ThreadStack, ToExtension, ToWebview } from '../src/types';
 
 declare function acquireVsCodeApi(): { postMessage(msg: ToExtension): void };
 const vscode = acquireVsCodeApi();
@@ -30,30 +31,53 @@ const MAX_LINES = 20;
 const SCROLLBAR = 16;
 const heightOf = (n: MethodNode) =>
   n.code ? HEADER + Math.min(n.code.split('\n').length, MAX_LINES) * LINE + 8 + SCROLLBAR : HEADER;
+const THREAD_COLORS = [
+  'var(--vscode-charts-orange, orange)',
+  'var(--vscode-charts-blue, #3794ff)',
+  'var(--vscode-charts-green, #89d185)',
+  'var(--vscode-charts-purple, #b180d7)',
+  'var(--vscode-charts-red, #f14c4c)',
+  'var(--vscode-charts-yellow, #cca700)',
+];
+const threadColor = (i: number) => THREAD_COLORS[i % THREAD_COLORS.length];
+
+type Theme = 'auto' | 'light' | 'dark';
+const THEMES: Record<Theme, [label: string, next: Theme]> = {
+  auto: ['◐ Auto', 'light'],
+  light: ['☀ Light', 'dark'],
+  dark: ['☾ Dark', 'auto'],
+};
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
 
 type BoxData = MethodNode & {
   expanded: boolean;
   bps: Set<string>;
   callSites: Set<number>;
   frameLine?: number;
+  topFrame: boolean;
   paused: boolean;
-  onPath: boolean;
+  color?: string;
   onToggle: () => void;
 };
 type Box = Node<BoxData, 'method'>;
 
 function MethodBox({ data: d }: NodeProps<Box>) {
-  const cls = ['box', d.paused && 'paused', d.onPath && 'path', d.external && 'external'].filter(Boolean).join(' ');
+  const cls = ['box', d.paused && 'paused', d.external && 'external', d.spanOnly && 'span'].filter(Boolean).join(' ');
   return (
-    <div className={cls}>
+    <div className={cls} style={d.color ? { borderColor: d.color } : undefined}>
       <Handle type="target" position={Position.Top} />
-      <div className="header" title="Double-click to open in editor" onDoubleClick={() => vscode.postMessage({ type: 'node:open', id: d.id })}>
+      <div
+        className="header"
+        title={d.spanOnly ? 'Recorded span (no matching code)' : 'Double-click to open in editor'}
+        onDoubleClick={() => !d.spanOnly && vscode.postMessage({ type: 'node:open', id: d.id })}
+      >
         <span className="name">
           {d.isInterface && '◇ '}
           {d.name}
           <span className="detail"> {d.detail}</span>
         </span>
-        {!d.external && (
+        {d.timing && <span className="timing">{d.timing}</span>}
+        {!d.external && !d.spanOnly && (
           <button onClick={d.onToggle} title={d.expanded ? 'Collapse' : 'Show calls'}>
             {d.expanded ? '−' : '+'}
           </button>
@@ -63,7 +87,7 @@ function MethodBox({ data: d }: NodeProps<Box>) {
         <pre className="code nowheel">
           {d.code.split('\n').map((text, i) => {
             const line = d.range.start + i;
-            const lineCls = line === d.frameLine ? (d.paused ? 'top' : 'frame') : d.callSites.has(line) ? 'call' : '';
+            const lineCls = line === d.frameLine ? (d.topFrame ? 'top' : 'frame') : d.callSites.has(line) ? 'call' : '';
             return (
               <div key={i} className={lineCls}>
                 <span
@@ -92,11 +116,32 @@ function Flow() {
   const [edges, setEdges] = useState<Record<string, CallEdge>>({});
   const [expanded, setExpanded] = useState(new Set<string>());
   const [pinned, setPinned] = useState(new Set<string>());
-  const [frames, setFrames] = useState<Frame[]>([]);
+  const [threads, setThreads] = useState<ThreadStack[]>([]);
+  const [allThreads, setAllThreads] = useState(true);
   const [bps, setBps] = useState(new Set<string>());
   const [showExternal, setShowExternal] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('flowlens.theme') as Theme) || 'auto');
+  const [, rerender] = useState(0);
   const loaded = useRef(new Set<string>());
   const flow = useReactFlow();
+
+  // Re-render when the computer or the editor switches light/dark.
+  useEffect(() => {
+    const update = () => rerender((n) => n + 1);
+    const observer = new MutationObserver(update);
+    observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    systemDark.addEventListener('change', update);
+    return () => {
+      observer.disconnect();
+      systemDark.removeEventListener('change', update);
+    };
+  }, []);
+  const scheme = theme === 'auto' ? (systemDark.matches ? 'dark' : 'light') : theme;
+  // Keep the editor's own colours when they already match; otherwise use FlowLens' palette.
+  const editorScheme = document.body.classList.contains('vscode-light') ? 'light' : 'dark';
+  const editorColors = !!getComputedStyle(document.documentElement).getPropertyValue('--vscode-editor-background');
+  const themeClass = editorColors && scheme === editorScheme ? 'flowlens' : `flowlens fl-${scheme}`;
 
   useEffect(() => {
     const onMessage = ({ data: m }: MessageEvent<ToWebview>) => {
@@ -108,16 +153,23 @@ function Flow() {
         setPinned(new Set());
         loaded.current = new Set([m.node.id]);
         vscode.postMessage({ type: 'node:expand', id: m.node.id });
+      } else if (m.type === 'graph:load') {
+        setRoot(m.flow.root);
+        setNodes(Object.fromEntries(m.flow.nodes.map((n) => [n.id, n])));
+        setEdges(Object.fromEntries(m.flow.edges.map((e) => [`${e.from}->${e.to}`, e])));
+        setExpanded(new Set(m.flow.expanded));
+        setPinned(new Set(m.flow.pinned));
+        loaded.current = new Set(m.flow.expanded);
       } else if (m.type === 'graph:add') {
         setNodes((ns) => ({ ...ns, ...Object.fromEntries(m.nodes.map((n) => [n.id, n])) }));
         setEdges((es) => ({ ...Object.fromEntries(m.edges.map((e) => [`${e.from}->${e.to}`, e])), ...es }));
       } else if (m.type === 'breakpoints:update') {
         setBps(new Set(m.breakpoints.map((b) => `${b.uri}#${b.line}`)));
       } else if (m.type === 'debug:stack') {
-        setFrames(m.frames);
-        setPinned((p) => new Set([...p, ...m.frames.map((f) => f.id)]));
+        setThreads(m.threads);
+        setPinned((p) => new Set([...p, ...m.threads.flatMap((t) => t.frames.map((f) => f.id))]));
       } else if (m.type === 'debug:clear') {
-        setFrames([]);
+        setThreads([]);
       }
     };
     window.addEventListener('message', onMessage);
@@ -170,16 +222,22 @@ function Flow() {
     return { pos, shownEdges };
   }, [root, nodes, edges, expanded, pinned, showExternal]);
 
-  const stackIds = new Set(frames.map((f) => f.id));
-  const onPath = new Set(stackIds);
-  for (const n of Object.values(nodes)) {
-    const { shownEdges } = layout;
-    if (n.isInterface && shownEdges.some((e) => e.to === n.id && stackIds.has(e.from)) && shownEdges.some((e) => e.from === n.id && stackIds.has(e.to)))
-      onPath.add(n.id);
-  }
+  // One path per thread: its frames plus interface nodes sitting between two of its frames.
+  const shownThreads = allThreads ? threads : threads.slice(0, 1);
+  const paths = shownThreads.map((t) => {
+    const ids = new Set(t.frames.map((f) => f.id));
+    for (const n of Object.values(nodes)) {
+      const between = (dir: 'in' | 'out') =>
+        layout.shownEdges.some((e) => (dir === 'in' ? e.to === n.id && ids.has(e.from) : e.from === n.id && ids.has(e.to)));
+      if (n.isInterface && between('in') && between('out')) ids.add(n.id);
+    }
+    return ids;
+  });
 
   const flowNodes: Box[] = Object.entries(layout.pos).map(([id, position]) => {
     const n = nodes[id];
+    const t = paths.findIndex((p) => p.has(id));
+    const frame = shownThreads[t]?.frames.find((f) => f.id === id);
     return {
       id,
       type: 'method',
@@ -191,59 +249,133 @@ function Flow() {
         expanded: expanded.has(id),
         bps,
         callSites: new Set(layout.shownEdges.filter((e) => e.from === id).flatMap((e) => e.callSiteLines)),
-        frameLine: frames.find((f) => f.id === id)?.line,
-        paused: frames[0]?.id === id,
-        onPath: onPath.has(id),
+        frameLine: frame?.line,
+        topFrame: shownThreads[t]?.frames[0]?.id === id,
+        paused: threads[0]?.frames[0]?.id === id,
+        color: t >= 0 ? threadColor(t) : undefined,
         onToggle: () => toggle(n),
       },
     };
   });
 
   const flowEdges: Edge[] = layout.shownEdges.map((e) => {
-    const hot = onPath.has(e.from) && onPath.has(e.to);
+    const t = paths.findIndex((p) => p.has(e.from) && p.has(e.to));
     return {
       id: `${e.from}->${e.to}`,
       source: e.from,
       target: e.to,
-      animated: hot,
+      animated: t >= 0,
+      label: e.viaMessage ? 'message' : undefined,
       markerEnd: { type: MarkerType.ArrowClosed },
       style: {
-        strokeDasharray: e.viaInterface ? '6 4' : undefined,
-        stroke: hot ? 'var(--vscode-charts-orange, orange)' : undefined,
-        strokeWidth: hot ? 2.5 : 1.5,
+        strokeDasharray: e.viaMessage ? '2 4' : e.viaInterface ? '6 4' : undefined,
+        stroke: t >= 0 ? threadColor(t) : undefined,
+        strokeWidth: t >= 0 ? 2.5 : 1.5,
       },
     };
   });
+
+  const snapshot = (visibleOnly: boolean): SavedFlow => ({
+    root,
+    nodes: Object.values(nodes).filter((n) => !visibleOnly || layout.pos[n.id]),
+    edges: visibleOnly ? layout.shownEdges : Object.values(edges),
+    expanded: [...expanded],
+    pinned: [...pinned],
+  });
+
+  const exportPng = async () => {
+    setExporting(true); // render every node, not just the ones on screen
+    await new Promise((r) => setTimeout(r, 100));
+    const ids = Object.keys(layout.pos);
+    const minX = Math.min(...ids.map((id) => layout.pos[id].x));
+    const minY = Math.min(...ids.map((id) => layout.pos[id].y));
+    const width = Math.max(...ids.map((id) => layout.pos[id].x + WIDTH)) - minX + 80;
+    const height = Math.max(...ids.map((id) => layout.pos[id].y + heightOf(nodes[id]))) - minY + 80;
+    try {
+      const dataUrl = await toPng(document.querySelector<HTMLElement>('.react-flow__viewport')!, {
+        width,
+        height,
+        skipFonts: true,
+        backgroundColor: getComputedStyle(document.querySelector('.flowlens')!).getPropertyValue('--vscode-editor-background') || '#1e1e1e',
+        style: { width: `${width}px`, height: `${height}px`, transform: `translate(${40 - minX}px, ${40 - minY}px) scale(1)` },
+      });
+      vscode.postMessage({ type: 'flow:png', dataUrl });
+    } finally {
+      setExporting(false);
+    }
+  };
 
   useEffect(() => {
     if (root) setTimeout(() => flow.fitView({ maxZoom: 1 }), 50);
   }, [root]);
 
   useEffect(() => {
-    const top = frames[0] && layout.pos[frames[0].id];
-    if (top) flow.setCenter(top.x + WIDTH / 2, top.y + heightOf(nodes[frames[0].id]) / 2, { zoom: flow.getZoom(), duration: 300 });
-  }, [frames]);
+    const top = threads[0]?.frames[0];
+    const p = top && layout.pos[top.id];
+    if (p) flow.setCenter(p.x + WIDTH / 2, p.y + heightOf(nodes[top.id]) / 2, { zoom: flow.getZoom(), duration: 300 });
+  }, [threads]);
 
   return (
+    <div className={themeClass}>
     <ReactFlow
       nodes={flowNodes}
       edges={flowEdges}
       nodeTypes={nodeTypes}
       nodesDraggable={false}
       nodesConnectable={false}
-      onlyRenderVisibleElements
+      onlyRenderVisibleElements={!exporting}
       minZoom={0.1}
-      forceColorMode={document.body.classList.contains('vscode-light') ? 'light' : 'dark'}
+      forceColorMode={scheme}
     >
-      <Panel position="top-left">
-        <label className="toolbar">
-          <input type="checkbox" checked={showExternal} onChange={(e) => setShowExternal(e.target.checked)} /> Show external calls
+      <Panel position="top-left" className="toolbar">
+        <label>
+          <input type="checkbox" checked={showExternal} onChange={(e) => setShowExternal(e.target.checked)} /> External calls
         </label>
+        <button title="Save as .flowlens.json (commit it to share)" onClick={() => vscode.postMessage({ type: 'flow:save', flow: snapshot(false) })}>
+          Save
+        </button>
+        <button title="Copy as Mermaid (for PRs, issues, docs)" onClick={() => vscode.postMessage({ type: 'flow:mermaid', flow: snapshot(true) })}>
+          Mermaid
+        </button>
+        <button title="Export as PNG image" onClick={exportPng}>
+          PNG
+        </button>
+        <button title="Ask AI to explain the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'explain', flow: snapshot(true) })}>
+          Explain
+        </button>
+        <button title="Ask AI a question about the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'ask', flow: snapshot(true) })}>
+          Ask…
+        </button>
+        <button
+          title={theme === 'auto' ? 'Theme: follows your computer (click to change)' : `Theme: ${theme} (click to change)`}
+          onClick={() => {
+            const next = THEMES[theme][1];
+            localStorage.setItem('flowlens.theme', next);
+            setTheme(next);
+          }}
+        >
+          {THEMES[theme][0]}
+        </button>
       </Panel>
+      {threads.length > 1 && (
+        <Panel position="top-right" className="toolbar legend">
+          <label>
+            <input type="checkbox" checked={allThreads} onChange={(e) => setAllThreads(e.target.checked)} /> All threads ({threads.length})
+          </label>
+          {shownThreads.map((t, i) => (
+            <div key={t.id}>
+              <span className="swatch" style={{ background: threadColor(i) }} />
+              {i === 0 ? '⏸ ' : ''}
+              {t.name}
+            </div>
+          ))}
+        </Panel>
+      )}
       <Background />
       <Controls showInteractive={false} />
       <MiniMap pannable zoomable />
     </ReactFlow>
+    </div>
   );
 }
 

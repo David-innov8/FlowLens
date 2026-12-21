@@ -1,9 +1,49 @@
 html,
 body,
-#root {
+#root,
+.flowlens {
   height: 100%;
   margin: 0;
   padding: 0;
+}
+
+/* Used when the chosen theme differs from the editor's (or the editor gives no colours). */
+.fl-dark,
+.fl-light {
+  background: var(--vscode-editor-background);
+  color: var(--vscode-foreground);
+}
+.fl-dark {
+  --vscode-editor-background: #1f1f1f;
+  --vscode-editor-foreground: #cccccc;
+  --vscode-foreground: #cccccc;
+  --vscode-editorWidget-background: #202020;
+  --vscode-panel-border: #454545;
+  --vscode-button-background: #0078d4;
+  --vscode-button-foreground: #ffffff;
+  --vscode-button-secondaryBackground: #313131;
+  --vscode-button-secondaryForeground: #cccccc;
+  --vscode-badge-background: #616161;
+  --vscode-badge-foreground: #f8f8f8;
+  --vscode-debugIcon-breakpointForeground: #e51400;
+  --vscode-editor-stackFrameHighlightBackground: #ffff0033;
+  --vscode-editor-focusedStackFrameHighlightBackground: #7abd7a4d;
+}
+.fl-light {
+  --vscode-editor-background: #ffffff;
+  --vscode-editor-foreground: #3b3b3b;
+  --vscode-foreground: #3b3b3b;
+  --vscode-editorWidget-background: #f8f8f8;
+  --vscode-panel-border: #e5e5e5;
+  --vscode-button-background: #005fb8;
+  --vscode-button-foreground: #ffffff;
+  --vscode-button-secondaryBackground: #e5e5e5;
+  --vscode-button-secondaryForeground: #3b3b3b;
+  --vscode-badge-background: #cccccc;
+  --vscode-badge-foreground: #3b3b3b;
+  --vscode-debugIcon-breakpointForeground: #e51400;
+  --vscode-editor-stackFrameHighlightBackground: #ffff6673;
+  --vscode-editor-focusedStackFrameHighlightBackground: #cee7ce73;
 }
 
 .react-flow__handle {
@@ -24,8 +64,8 @@ body,
   font-size: 12px;
 }
 
-.box.path {
-  border-color: var(--vscode-charts-orange, orange);
+.box.span {
+  border-style: dashed;
 }
 
 .box.paused {
@@ -117,8 +157,46 @@ body,
   background: var(--vscode-editor-stackFrameHighlightBackground, rgba(255, 255, 0, 0.25));
 }
 
+.timing {
+  font-weight: normal;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--vscode-badge-background, #4d4d4d);
+  color: var(--vscode-badge-foreground, #fff);
+  white-space: nowrap;
+}
+
 .toolbar {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, #252526);
   font-family: var(--vscode-font-family, sans-serif);
   font-size: 12px;
-  color: var(--vscode-foreground);
+  color: var(--vscode-foreground, #ccc);
+}
+
+.toolbar button {
+  border: none;
+  border-radius: 3px;
+  padding: 3px 8px;
+  cursor: pointer;
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+}
+
+.legend {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 2px;
 }

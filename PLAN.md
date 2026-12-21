@@ -105,14 +105,14 @@ type CallEdge = {
 
 ### Out of scope (post-MVP)
 
-- Auto-detecting entry points (ASP.NET endpoints, Go `http.HandleFunc`, gRPC).
-- MediatR / message bus linking (`mediator.Send(cmd)` → handler).
-- Recording real request runs (OpenTelemetry / runtime traces).
-- Multi-goroutine / multi-thread views.
-- Saving, exporting or sharing diagrams.
-- AI features (explain flow, ask questions about a path).
-- Other languages, other editors (JetBrains, Visual Studio).
-- Remote debugging, attach-to-process edge cases.
+- ~~Auto-detecting entry points~~ — done after MVP (see `MVP_IMPLEMENTATION.md` §Post-MVP).
+- ~~MediatR / message bus linking~~ — done after MVP.
+- ~~Recording real request runs~~ — done (OpenTelemetry receiver).
+- ~~Multi-goroutine / multi-thread views~~ — done.
+- ~~Saving, exporting or sharing diagrams~~ — done (`.flowlens.json`, Mermaid, PNG).
+- ~~AI features~~ — done (Explain / Ask, VS Code language model API or copy-prompt fallback).
+- ~~Other languages~~ — done (TS/JS, Python, Java/Kotlin, Rust). ~~Other editors~~ — Open VSX package, Visual Studio plugin and JetBrains plugin written (`editors/`); VS and JetBrains not yet run in a real IDE.
+- ~~Remote debugging, attach-to-process~~ — done (remote path matching + sample attach configs).
 
 ### MVP done when
 

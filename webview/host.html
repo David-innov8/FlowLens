@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Page used by the Visual Studio and JetBrains plugins. VS Code builds its own page in src/extension.ts. -->
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="webview.css" />
+    <style>
+      body {
+        font-size: 13px;
+        font-family: var(--vscode-font-family);
+        --vscode-font-family: system-ui, sans-serif;
+        --vscode-editor-font-family: Consolas, Menlo, monospace;
+      }
+    </style>
+    <script>
+      /*HOST_BRIDGE*/
+      window.acquireVsCodeApi = () => ({
+        postMessage: (m) => (window.chrome && chrome.webview ? chrome.webview.postMessage(m) : window.flowlensSend(JSON.stringify(m))),
+      });
+      if (window.chrome && chrome.webview) chrome.webview.addEventListener('message', (e) => window.postMessage(e.data, '*'));
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script src="webview.js"></script>
+  </body>
+</html>

@@ -2,7 +2,14 @@ import * as vscode from 'vscode';
 import type { CallEdge, MethodNode } from './types';
 
 const cmd = vscode.commands.executeCommand;
-const methodKinds = [vscode.SymbolKind.Method, vscode.SymbolKind.Function, vscode.SymbolKind.Constructor];
+export const methodKinds = [vscode.SymbolKind.Method, vscode.SymbolKind.Function, vscode.SymbolKind.Constructor];
+const typeKinds = [vscode.SymbolKind.Class, vscode.SymbolKind.Struct];
+const messageCall = /\.(?:Send|Publish)(?:Async)?\s*(?:<[^>]*>)?\s*\(\s*(?:new\s+)?/g;
+
+export const unwrap = (loc: vscode.Location | vscode.LocationLink) =>
+  'targetUri' in loc
+    ? { uri: loc.targetUri, pos: (loc.targetSelectionRange ?? loc.targetRange).start }
+    : { uri: loc.uri, pos: loc.range.start };
 
 export const known = new Map<string, { item: vscode.CallHierarchyItem; node: MethodNode }>();
 
@@ -42,11 +49,44 @@ async function implementations(item: vscode.CallHierarchyItem) {
   const locations = (await cmd<(vscode.Location | vscode.LocationLink)[]>('vscode.executeImplementationProvider', item.uri, item.selectionRange.start)) ?? [];
   const impls: vscode.CallHierarchyItem[] = [];
   for (const loc of locations) {
-    const [uri, range] = 'targetUri' in loc ? [loc.targetUri, loc.targetSelectionRange ?? loc.targetRange] : [loc.uri, loc.range];
-    const [impl] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, range.start)) ?? [];
+    const { uri, pos } = unwrap(loc);
+    const [impl] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? [];
     if (impl) impls.push(impl);
   }
   return impls;
+}
+
+/** MediatR-style dispatch: type of the `.Send(x)` argument → classes implementing `*Handler<ThatType>` → their `Handle*` method. */
+async function messageHandlers(uri: vscode.Uri, pos: vscode.Position) {
+  const [typeLoc] = [
+    ...((await cmd<(vscode.Location | vscode.LocationLink)[]>('vscode.executeTypeDefinitionProvider', uri, pos)) ?? []),
+    ...((await cmd<(vscode.Location | vscode.LocationLink)[]>('vscode.executeDefinitionProvider', uri, pos)) ?? []),
+  ];
+  if (!typeLoc) return [];
+  const type = unwrap(typeLoc);
+  if (!vscode.workspace.getWorkspaceFolder(type.uri)) return [];
+  const typeDoc = await vscode.workspace.openTextDocument(type.uri);
+  const word = typeDoc.getWordRangeAtPosition(type.pos);
+  if (!word) return [];
+  const handlerOf = new RegExp(`Handler\\s*<\\s*${typeDoc.getText(word)}\\b`);
+
+  const handlers: vscode.CallHierarchyItem[] = [];
+  for (const ref of (await cmd<vscode.Location[]>('vscode.executeReferenceProvider', type.uri, type.pos)) ?? []) {
+    const doc = await vscode.workspace.openTextDocument(ref.uri);
+    if (!handlerOf.test(doc.lineAt(ref.range.start.line).text)) continue;
+    let handle: vscode.DocumentSymbol | undefined;
+    const walk = (syms: vscode.DocumentSymbol[] = []) =>
+      syms.forEach((s) => {
+        if (!s.range.contains(ref.range.start)) return;
+        if (typeKinds.includes(s.kind)) handle = s.children.find((c) => methodKinds.includes(c.kind) && c.name.startsWith('Handle')) ?? handle;
+        walk(s.children);
+      });
+    walk(await cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', ref.uri));
+    if (!handle) continue;
+    const [item] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', ref.uri, handle.selectionRange.start)) ?? [];
+    if (item) handlers.push(item);
+  }
+  return handlers;
 }
 
 /** Method enclosing `line` (not the method being called on that line). */
@@ -71,14 +111,41 @@ export async function methodAt(uri: vscode.Uri, line: number): Promise<MethodNod
   return item && toNode(item);
 }
 
-export async function rootAt(uri: vscode.Uri, pos: vscode.Position) {
-  known.clear();
-  const [item] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? [];
+export async function rootAt(uri: vscode.Uri, pos: vscode.Position, enclosing = false) {
+  const [item] = enclosing ? [] : ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? []);
   return item ? toNode(item) : methodAt(uri, pos.line);
 }
 
+const fileCache = new Map<string, vscode.Uri | undefined>();
+
+/** Maps a path reported by a debugger or trace (possibly from another machine/container, or relative) to a workspace file. */
+export async function localFile(path: string) {
+  if (fileCache.has(path)) return fileCache.get(path);
+  let uri: vscode.Uri | undefined = vscode.Uri.file(path);
+  if (!vscode.workspace.getWorkspaceFolder(uri)) {
+    const parts = path.split(/[\\/]/).filter(Boolean);
+    const candidates = await vscode.workspace.findFiles(`**/${parts.at(-1)}`, '**/{node_modules,bin,obj,vendor}/**');
+    const score = (u: vscode.Uri) => {
+      const segs = u.path.split('/');
+      let n = 0;
+      while (n < parts.length && segs[segs.length - 1 - n] === parts[parts.length - 1 - n]) n++;
+      return n;
+    };
+    uri = candidates.sort((a, b) => score(b) - score(a))[0];
+  }
+  fileCache.set(path, uri);
+  return uri;
+}
+
 export async function expand(id: string) {
-  const { item, node } = known.get(id)!;
+  if (!known.has(id)) {
+    // Node came from a saved flow: rebuild its call hierarchy item from uri#line.
+    const at = id.lastIndexOf('#');
+    if (at > 0) await methodAt(vscode.Uri.parse(id.slice(0, at)), Number(id.slice(at + 1)));
+  }
+  const k = known.get(id);
+  if (!k) return { nodes: [], edges: [] };
+  const { item, node } = k;
   const nodes: MethodNode[] = [];
   const edges: CallEdge[] = [];
 
@@ -111,6 +178,19 @@ export async function expand(id: string) {
     }
     nodes.push(target);
     edges.push({ from: id, to: target.id, callSiteLines: call.fromRanges.map((r) => r.start.line), viaInterface });
+  }
+
+  if (item.uri.path.endsWith('.cs')) {
+    for (const [i, text] of node.code.split('\n').entries()) {
+      const line = node.range.start + i;
+      for (const m of text.matchAll(messageCall)) {
+        for (const handler of await messageHandlers(item.uri, new vscode.Position(line, m.index + m[0].length))) {
+          const target = await toNode(handler);
+          nodes.push(target);
+          edges.push({ from: id, to: target.id, callSiteLines: [line], viaMessage: true });
+        }
+      }
+    }
   }
   return { nodes, edges };
 }

@@ -1,0 +1,166 @@
+import * as http from 'node:http';
+import * as zlib from 'node:zlib';
+
+export type Span = {
+  traceId: string;
+  spanId: string;
+  parentId: string;
+  name: string;
+  start: number; // µs since epoch
+  end: number;
+  attrs: Record<string, string | number | boolean>;
+};
+
+export const traces = new Map<string, Span[]>();
+const MAX_TRACES = 100;
+let server: http.Server | undefined;
+
+type Field = { no: number; n: number; bytes: Uint8Array };
+
+/** Minimal protobuf reader: enough to walk OTLP ExportTraceServiceRequest. */
+function fields(b: Uint8Array): Field[] {
+  const out: Field[] = [];
+  let i = 0;
+  const varint = () => {
+    let n = 0;
+    let mul = 1;
+    let byte: number;
+    do {
+      byte = b[i++];
+      n += (byte & 0x7f) * mul;
+      mul *= 128;
+    } while (byte & 0x80);
+    return n;
+  };
+  while (i < b.length) {
+    const tag = varint();
+    const wire = tag & 7;
+    const f: Field = { no: Math.floor(tag / 8), n: 0, bytes: new Uint8Array() };
+    if (wire === 0) f.n = varint();
+    else if (wire === 1 || wire === 5 || wire === 2) {
+      const len = wire === 1 ? 8 : wire === 5 ? 4 : varint();
+      f.bytes = b.subarray(i, i + len);
+      i += len;
+    } else throw new Error(`unsupported protobuf wire type ${wire}`);
+    out.push(f);
+  }
+  return out;
+}
+
+const str = (b: Uint8Array) => Buffer.from(b).toString('utf8');
+const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+const view = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+const micros = (b: Uint8Array) => Number(view(b).getBigUint64(0, true) / 1000n);
+
+function keyValue(b: Uint8Array): [string, string | number | boolean] {
+  let key = '';
+  let value: string | number | boolean = '';
+  for (const f of fields(b)) {
+    if (f.no === 1) key = str(f.bytes);
+    if (f.no === 2)
+      for (const v of fields(f.bytes)) {
+        if (v.no === 1) value = str(v.bytes);
+        if (v.no === 2) value = !!v.n;
+        if (v.no === 3) value = v.n;
+        if (v.no === 4) value = view(v.bytes).getFloat64(0, true);
+      }
+  }
+  return [key, value];
+}
+
+function decodeProtobuf(body: Uint8Array): Span[] {
+  const spans: Span[] = [];
+  for (const rs of fields(body)) {
+    if (rs.no !== 1) continue;
+    const resource: Span['attrs'] = {};
+    for (const f of fields(rs.bytes)) {
+      if (f.no === 1) for (const a of fields(f.bytes)) if (a.no === 1) Object.assign(resource, Object.fromEntries([keyValue(a.bytes)]));
+      if (f.no !== 2) continue;
+      for (const sp of fields(f.bytes)) {
+        if (sp.no !== 2) continue;
+        const s: Span = { traceId: '', spanId: '', parentId: '', name: '', start: 0, end: 0, attrs: { ...resource } };
+        for (const p of fields(sp.bytes)) {
+          if (p.no === 1) s.traceId = hex(p.bytes);
+          if (p.no === 2) s.spanId = hex(p.bytes);
+          if (p.no === 4) s.parentId = hex(p.bytes);
+          if (p.no === 5) s.name = str(p.bytes);
+          if (p.no === 7) s.start = micros(p.bytes);
+          if (p.no === 8) s.end = micros(p.bytes);
+          if (p.no === 9) Object.assign(s.attrs, Object.fromEntries([keyValue(p.bytes)]));
+        }
+        spans.push(s);
+      }
+    }
+  }
+  return spans;
+}
+
+type JsonKV = { key: string; value: { stringValue?: string; boolValue?: boolean; intValue?: string | number; doubleValue?: number } };
+type JsonSpan = {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes?: JsonKV[];
+};
+type JsonRequest = { resourceSpans?: { resource?: { attributes?: JsonKV[] }; scopeSpans?: { spans?: JsonSpan[] }[] }[] };
+
+const jsonAttrs = (kvs: JsonKV[] = []) =>
+  Object.fromEntries(kvs.map(({ key, value: v }) => [key, v.stringValue ?? v.boolValue ?? Number(v.intValue ?? v.doubleValue ?? 0)]));
+
+function decodeJson(text: string): Span[] {
+  return ((JSON.parse(text) as JsonRequest).resourceSpans ?? []).flatMap((rs) => {
+    const resource = jsonAttrs(rs.resource?.attributes);
+    return (rs.scopeSpans ?? []).flatMap((ss) =>
+      (ss.spans ?? []).map((s): Span => ({
+        traceId: s.traceId,
+        spanId: s.spanId,
+        parentId: s.parentSpanId ?? '',
+        name: s.name,
+        start: Number(BigInt(s.startTimeUnixNano) / 1000n),
+        end: Number(BigInt(s.endTimeUnixNano) / 1000n),
+        attrs: { ...resource, ...jsonAttrs(s.attributes) },
+      })),
+    );
+  });
+}
+
+/** OTLP/HTTP receiver (protobuf or JSON) on localhost. Metrics/logs are accepted and ignored. */
+export function startRecording(port: number, onChange: () => void) {
+  stopRecording();
+  return new Promise<void>((resolve, reject) => {
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const json = !!req.headers['content-type']?.includes('json');
+        try {
+          let body = Buffer.concat(chunks);
+          if (req.headers['content-encoding'] === 'gzip') body = zlib.gunzipSync(body);
+          if (req.url?.startsWith('/v1/traces')) {
+            for (const s of json ? decodeJson(body.toString()) : decodeProtobuf(body)) {
+              if (!traces.has(s.traceId)) {
+                traces.set(s.traceId, []);
+                if (traces.size > MAX_TRACES) traces.delete(traces.keys().next().value!);
+              }
+              traces.get(s.traceId)!.push(s);
+            }
+            onChange();
+          }
+          res.writeHead(200, { 'content-type': json ? 'application/json' : 'application/x-protobuf' }).end(json ? '{}' : undefined);
+        } catch (e) {
+          res.writeHead(400).end(String(e));
+        }
+      });
+    });
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
+  });
+}
+
+export function stopRecording() {
+  server?.close();
+  server = undefined;
+}

@@ -99,6 +99,46 @@ Data model additions to `PLAN.md` §5: `MethodNode.external: boolean` (outside w
 4. Theme with VS Code CSS variables (`--vscode-editor-background`, etc.).
 5. Run the "MVP done when" checklist from `PLAN.md` §6; `vsce package` → `.vsix`.
 
+## Post-MVP — Entry Points + Message Linking
+
+1. `src/entrypoints.ts` + command **FlowLens: Show Entry Points**: text scan of `*.cs` / `*.go` → QuickPick → opens flow.
+   - C#: `[HttpGet/Post/...]` (+ class `[Route]` prefix), `app.MapGet/Post/...(route, handler)`, gRPC `override ... ServerCallContext`.
+   - Go: `.HandleFunc/Handle/Get/POST/...("/route", handler)`.
+   - Handler is a method name → definition provider; inline lambda → enclosing method.
+2. MediatR linking in `graph.ts` `expand()` (C# only): `.Send(x)` / `.Publish(x)` → type of `x` → references with `*Handler<ThatType>` → class's `Handle*` method. Dotted edge labelled "message".
+3. `samples/dotnet-bank`: ASP.NET + MediatR 12 (controller, minimal API, 1 request handler, 2 notification handlers).
+
+✅ Check: in dotnet-bank, Show Entry Points → `POST /api/Transfers` → `Create` → message → `TransferMoneyHandler.Handle` → message → `AuditOnTransfer` + `EmailOnTransfer`.
+
+## Post-MVP 2 — Recording, Threads, Sharing, AI, Languages, Remote
+
+1. **Recording** — `src/otlp.ts` (OTLP/HTTP receiver on `localhost:4318`, protobuf + JSON, no deps) and `src/recording.ts` (span → method).
+   - Commands: Start Recording / Stop Recording / Show Recorded Request. Status bar shows request count.
+   - Span → method: `code.filepath` + `code.lineno` → `code.function` (+ namespace) via workspace symbols → `http.route` via entry points → otherwise a dashed "span only" box (DB, outgoing HTTP).
+   - App setup: OTLP over HTTP to `http://localhost:4318`. .NET/Python: `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. Go `otlptracehttp`, Node and Java agent use this by default.
+   - `samples/dotnet-bank` is instrumented; `Tracing.Trace()` adds `code.*` attributes for exact mapping.
+2. **All threads** — on pause, `threads` + `stackTrace` for up to 50 threads/goroutines; only those with workspace frames are shown, one colour each, focused thread first. Legend + "All threads" toggle.
+3. **Save / export / share** — toolbar: Save (`.flowlens.json`, workspace-relative paths so teammates can open it), Mermaid (clipboard), PNG. Command: Open Saved Flow. Saved boxes can still be expanded.
+4. **AI** — toolbar: Explain / Ask… Sends Mermaid + code of visible boxes to `vscode.lm` (Copilot etc.); answer opens as Markdown. No model available (e.g. Cursor) → prompt copied to clipboard.
+5. **Languages** — right-click menu for C#, Go, TS/JS, Python, Java, Kotlin, Rust (any language server with call hierarchy). Entry points: Express, Flask/FastAPI, Spring added.
+6. **Remote / attach** — debugger and trace paths that aren't in the workspace (containers, other machines) are matched to local files by longest path suffix. Sample attach configs in `samples/*/.vscode/launch.json`.
+
+Tested here: OTLP decoding against the real .NET exporter, entry point scanning (all languages), webview (threads, timings, save/Mermaid/AI messages, PNG). Not tested: anything needing a language server or debugger (none installed).
+
+## Post-MVP 3 — Other Editors
+
+All hosts reuse the same diagram bundle (`dist/webview.js` + `webview.css`). `webview/host.html` stands in for VS Code: theme colours + a message bridge (WebView2 `chrome.webview` or JetBrains `flowlensSend`).
+
+| Editor | Where | Code source | Build | Status |
+|---|---|---|---|---|
+| Cursor, Windsurf, VSCodium | Open VSX | same extension | `npm run package` → `.vsix`; `npx ovsx create-namespace frenzy -p <token>` once, then `npm run publish:ovsx -- -p <token>` | packaged, not published (needs your token from open-vsx.org) |
+| Visual Studio 2022/2026 (Windows) | `editors/visualstudio` | Roslyn (`VisualStudioWorkspace`), DTE debugger | Windows: open the `.csproj` in VS, F5 (experimental instance) or build for `.vsix` | compiles on macOS; not run |
+| JetBrains IDEs | `editors/jetbrains` | PSI references + `DefinitionsScopedSearch`, XDebugger | JDK 21 + Gradle: `gradle buildPlugin` (zip) / `gradle runIde` | written; not compiled |
+
+- Visual Studio: C# only. Show Flow (editor right-click), Open Saved Flow (Tools), breakpoints (polled every 1s), all-thread stacks, MediatR, save/Mermaid/PNG. AI = prompt to clipboard. No entry points / recording yet.
+- JetBrains: any language whose plugin builds PSI (Java, Kotlin, Go, Python, JS/TS, Rust). Functions are detected by PSI class name. Rider C# is **not** supported (C# lives in Rider's .NET backend). AI = prompt to clipboard. No entry points / recording yet.
+- Saved `.flowlens.json` files use project-relative paths in every editor, so they open across editors.
+
 ## Known MVP Limits
 
 - Node ids use line numbers → editing files while the diagram is open can make it stale. Reopen to refresh.

@@ -1,8 +1,16 @@
 import * as vscode from 'vscode';
-import { expand, known, methodAt, rootAt } from './graph';
-import type { CallEdge, Frame, MethodNode, ToExtension, ToWebview } from './types';
+import { findEntryPoints, resolveEntry } from './entrypoints';
+import { expand, known, localFile, methodAt, rootAt } from './graph';
+import { startRecording, stopRecording, traces } from './otlp';
+import { traceFlow, traceLabel } from './recording';
+import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
+import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
+
+const MAX_THREADS = 50;
 
 let panel: vscode.WebviewPanel | undefined;
+let initial: ToWebview | undefined; // what a freshly loaded webview should show
+let shownSession: vscode.DebugSession | undefined;
 const post = (msg: ToWebview) => panel?.webview.postMessage(msg);
 
 const sourceBreakpoints = () =>
@@ -15,40 +23,111 @@ const sendBreakpoints = () =>
   });
 
 export function activate(ctx: vscode.ExtensionContext) {
+  const open = (msg: ToWebview | undefined) => {
+    if (!msg) {
+      vscode.window.showWarningMessage(
+        'FlowLens: no method found here. Put the cursor on a method, and make sure the language extension (C# v2.140+, Go, TypeScript, Python, Java, …) is installed.',
+      );
+      return;
+    }
+    initial = msg;
+    if (panel) {
+      panel.reveal();
+      post(msg);
+      return;
+    }
+    panel = vscode.window.createWebviewPanel('flowlens', 'FlowLens', vscode.ViewColumn.Beside, {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [vscode.Uri.joinPath(ctx.extensionUri, 'dist')],
+    });
+    panel.webview.html = html(panel.webview, ctx.extensionUri);
+    panel.onDidDispose(() => (panel = undefined));
+    panel.webview.onDidReceiveMessage(handle);
+  };
+  const openRoot = (root: MethodNode | undefined) => open(root && { type: 'graph:init', node: root });
+
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
+  status.command = 'flowlens.showRecording';
+  status.tooltip = 'FlowLens is recording OpenTelemetry traces — click to open one';
+  const updateStatus = () => {
+    status.text = `$(record) FlowLens: ${traces.size} request${traces.size === 1 ? '' : 's'}`;
+    status.show();
+  };
+
   ctx.subscriptions.push(
+    status,
+    { dispose: stopRecording },
     vscode.commands.registerCommand('flowlens.showFlow', async () => {
       const editor = vscode.window.activeTextEditor;
-      const root = editor && (await rootAt(editor.document.uri, editor.selection.active));
-      if (!root) {
-        vscode.window.showWarningMessage(
-          'FlowLens: no method found here. Put the cursor on a method, and make sure the C# (v2.140+) or Go extension is installed.',
-        );
+      known.clear();
+      openRoot(editor && (await rootAt(editor.document.uri, editor.selection.active)));
+    }),
+    vscode.commands.registerCommand('flowlens.showEntryPoints', async () => {
+      const entries = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: 'FlowLens: finding entry points' },
+        findEntryPoints,
+      );
+      if (!entries.length) {
+        vscode.window.showInformationMessage('FlowLens: no HTTP or gRPC entry points found in this workspace.');
         return;
       }
-      if (panel) {
-        panel.reveal();
-        post({ type: 'graph:init', node: root });
+      const pick = await vscode.window.showQuickPick(
+        entries.map((e) => ({ label: e.label, description: e.description, detail: vscode.workspace.asRelativePath(e.uri), e })),
+        { placeHolder: 'Pick an entry point', matchOnDescription: true },
+      );
+      if (!pick) return;
+      known.clear();
+      openRoot(await resolveEntry(pick.e));
+    }),
+    vscode.commands.registerCommand('flowlens.startRecording', async () => {
+      const port = vscode.workspace.getConfiguration('flowlens').get('recording.port', 4318);
+      try {
+        await startRecording(port, updateStatus);
+      } catch (e) {
+        vscode.window.showErrorMessage(`FlowLens: can't listen on port ${port} (${e}). Change the "flowlens.recording.port" setting.`);
         return;
       }
-      panel = vscode.window.createWebviewPanel('flowlens', 'FlowLens', vscode.ViewColumn.Beside, {
-        enableScripts: true,
-        retainContextWhenHidden: true,
-        localResourceRoots: [vscode.Uri.joinPath(ctx.extensionUri, 'dist')],
-      });
-      panel.webview.html = html(panel.webview, ctx.extensionUri);
-      panel.onDidDispose(() => (panel = undefined));
-      panel.webview.onDidReceiveMessage((msg: ToExtension) => handle(msg, root));
+      updateStatus();
+      vscode.window.showInformationMessage(
+        `FlowLens is recording. Send your app's OpenTelemetry traces to http://localhost:${port} (OTLP over HTTP, protobuf or JSON).`,
+      );
+    }),
+    vscode.commands.registerCommand('flowlens.stopRecording', () => {
+      stopRecording();
+      status.hide();
+    }),
+    vscode.commands.registerCommand('flowlens.showRecording', async () => {
+      const pick = await vscode.window.showQuickPick(
+        [...traces.values()].reverse().map((spans) => ({ ...traceLabel(spans), spans })),
+        { placeHolder: traces.size ? 'Pick a recorded request' : 'Nothing recorded yet — run "FlowLens: Start Recording" and send a request' },
+      );
+      if (!pick) return;
+      const flow = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: 'FlowLens: mapping spans to code' },
+        () => traceFlow(pick.spans),
+      );
+      open({ type: 'graph:load', flow });
+    }),
+    vscode.commands.registerCommand('flowlens.openFlow', async () => {
+      const flow = await loadFlow();
+      if (flow) {
+        known.clear();
+        open({ type: 'graph:load', flow });
+      }
     }),
     vscode.debug.onDidChangeBreakpoints(sendBreakpoints),
     vscode.debug.onDidChangeActiveStackItem(showStack),
-    vscode.debug.onDidTerminateDebugSession(() => post({ type: 'debug:clear' })),
+    vscode.debug.onDidTerminateDebugSession((s) => {
+      if (s === shownSession) post({ type: 'debug:clear' });
+    }),
   );
 }
 
-async function handle(msg: ToExtension, root: MethodNode) {
+async function handle(msg: ToExtension) {
   switch (msg.type) {
     case 'ready':
-      post({ type: 'graph:init', node: root });
+      if (initial) post(initial);
       sendBreakpoints();
       showStack(vscode.debug.activeStackItem);
       break;
@@ -57,7 +136,12 @@ async function handle(msg: ToExtension, root: MethodNode) {
       break;
     case 'node:open': {
       const k = known.get(msg.id);
-      if (k) vscode.window.showTextDocument(k.item.uri, { selection: k.item.selectionRange, viewColumn: vscode.ViewColumn.One });
+      const at = msg.id.lastIndexOf('#');
+      const line = Number(msg.id.slice(at + 1));
+      vscode.window.showTextDocument(k?.item.uri ?? vscode.Uri.parse(msg.id.slice(0, at)), {
+        selection: k?.item.selectionRange ?? new vscode.Range(line, 0, line, 0),
+        viewColumn: vscode.ViewColumn.One,
+      });
       break;
     }
     case 'breakpoint:toggle': {
@@ -71,30 +155,51 @@ async function handle(msg: ToExtension, root: MethodNode) {
         ]);
       break;
     }
+    case 'flow:save':
+      return saveFlow(msg.flow);
+    case 'flow:mermaid':
+      return copyMermaid(msg.flow);
+    case 'flow:png':
+      return savePng(msg.dataUrl);
+    case 'flow:ai':
+      return askAi(msg.flow, msg.mode);
   }
 }
 
+type DapFrame = { source?: { path?: string }; line: number };
+
+/** Paused → stacks of every thread/goroutine that is inside workspace code (focused thread first). */
 async function showStack(item: vscode.DebugThread | vscode.DebugStackFrame | undefined) {
   if (!panel) return;
   // Only a focused stack frame means "paused"; a bare thread or nothing means running/ended.
   if (!item || !('frameId' in item)) return post({ type: 'debug:clear' });
+  const { session } = item;
+  shownSession = session;
   try {
-    const { stackFrames } = await item.session.customRequest('stackTrace', { threadId: item.threadId, levels: 100 });
+    const { threads } = (await session.customRequest('threads')) as { threads: { id: number; name: string }[] };
+    const ordered = [...threads.filter((t) => t.id === item.threadId), ...threads.filter((t) => t.id !== item.threadId)];
     const nodes: MethodNode[] = [];
     const edges: CallEdge[] = [];
-    const frames: Frame[] = [];
-    for (const f of stackFrames as { source?: { path?: string }; line: number }[]) {
-      if (!f.source?.path || !f.line) continue;
-      const line = f.line - 1; // DAP lines are 1-based
-      const node = await methodAt(vscode.Uri.file(f.source.path), line);
-      if (!node) continue;
-      const callee = frames.at(-1);
-      if (callee && callee.id !== node.id) edges.push({ from: node.id, to: callee.id, callSiteLines: [line] });
-      nodes.push(node);
-      frames.push({ id: node.id, line });
+    const stacks: ThreadStack[] = [];
+    for (const t of ordered.slice(0, MAX_THREADS)) {
+      const { stackFrames } = (await Promise.resolve(session.customRequest('stackTrace', { threadId: t.id, levels: 100 })).catch(() => ({
+        stackFrames: [],
+      }))) as { stackFrames: DapFrame[] };
+      const frames: Frame[] = [];
+      for (const f of stackFrames) {
+        const uri = f.source?.path && f.line ? await localFile(f.source.path) : undefined;
+        const line = f.line - 1; // DAP lines are 1-based
+        const node = uri && (await methodAt(uri, line));
+        if (!node) continue;
+        const callee = frames.at(-1);
+        if (callee && callee.id !== node.id) edges.push({ from: node.id, to: callee.id, callSiteLines: [line] });
+        nodes.push(node);
+        frames.push({ id: node.id, line });
+      }
+      if (frames.length) stacks.push({ id: t.id, name: t.name, frames });
     }
     post({ type: 'graph:add', nodes, edges });
-    post({ type: 'debug:stack', frames });
+    post({ type: 'debug:stack', threads: stacks });
   } catch {
     post({ type: 'debug:clear' });
   }
@@ -107,7 +212,7 @@ function html(webview: vscode.Webview, extensionUri: vscode.Uri) {
 <html>
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; img-src ${webview.cspSource} data: blob:; script-src 'nonce-${nonce}';">
   <link rel="stylesheet" href="${asset('webview.css')}">
 </head>
 <body>

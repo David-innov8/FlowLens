@@ -1,0 +1,26 @@
+<idea-plugin>
+    <id>flowlens</id>
+    <name>FlowLens</name>
+    <vendor>frenzy</vendor>
+    <description><![CDATA[
+    See your app as a clickable flow of methods (boxes) and calls (arrows) with the code inside each box.
+    Set breakpoints from the diagram and watch the paused call path light up while debugging, one colour per thread.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.xdebugger</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow id="FlowLens" anchor="right" factoryClass="flowlens.FlowWindowFactory"/>
+    </extensions>
+
+    <actions>
+        <action id="FlowLens.ShowFlow" class="flowlens.ShowFlowAction" text="FlowLens: Show Flow From Here">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+        <action id="FlowLens.OpenFlow" class="flowlens.OpenFlowAction" text="FlowLens: Open Saved Flow...">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

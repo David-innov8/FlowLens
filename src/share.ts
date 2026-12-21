@@ -1,0 +1,104 @@
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import type { MethodNode, SavedFlow } from './types';
+
+const workspaceRoot = () => vscode.workspace.workspaceFolders?.[0]?.uri;
+
+/** Rewrites node uris (and the ids built from them) so saved flows work on other machines. */
+function mapUris(flow: SavedFlow, f: (uri: string) => string): SavedFlow {
+  const ids = new Map(flow.nodes.map((n) => [n.id, n.uri ? `${f(n.uri)}#${n.range.start}` : n.id]));
+  const id = (x: string) => ids.get(x) ?? x;
+  return {
+    root: id(flow.root),
+    nodes: flow.nodes.map((n) => ({ ...n, id: id(n.id), uri: n.uri && f(n.uri) })),
+    edges: flow.edges.map((e) => ({ ...e, from: id(e.from), to: id(e.to) })),
+    expanded: flow.expanded.map(id),
+    pinned: flow.pinned.map(id),
+  };
+}
+
+export async function saveFlow(flow: SavedFlow) {
+  const root = workspaceRoot();
+  const name = flow.nodes.find((n) => n.id === flow.root)?.name.replace(/\W+/g, '-') || 'flow';
+  const target = await vscode.window.showSaveDialog({
+    defaultUri: root && vscode.Uri.joinPath(root, `${name}.flowlens.json`),
+    filters: { FlowLens: ['json'] },
+  });
+  if (!target) return;
+  const portable = mapUris(flow, (u) => vscode.workspace.asRelativePath(vscode.Uri.parse(u), false));
+  await vscode.workspace.fs.writeFile(target, Buffer.from(JSON.stringify(portable, null, 2)));
+  vscode.window.showInformationMessage(`FlowLens: saved ${vscode.workspace.asRelativePath(target)}`);
+}
+
+export async function loadFlow() {
+  const [file] = (await vscode.window.showOpenDialog({ defaultUri: workspaceRoot(), filters: { FlowLens: ['json'] } })) ?? [];
+  if (!file) return;
+  const flow = JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(file)).toString()) as SavedFlow;
+  const base = workspaceRoot() ?? vscode.Uri.joinPath(file, '..');
+  return mapUris(flow, (p) => (path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(base, p)).toString());
+}
+
+export function mermaid(flow: SavedFlow) {
+  const key = new Map(flow.nodes.map((n, i) => [n.id, `n${i}`]));
+  const text = (n: MethodNode) => `${n.isInterface ? '◇ ' : ''}${n.name}${n.timing ? ` (${n.timing})` : ''}`.replace(/"/g, '#quot;');
+  const arrow = (e: SavedFlow['edges'][number]) => (e.viaMessage ? '-. message .->' : e.viaInterface ? '-.->' : '-->');
+  return [
+    'flowchart TD',
+    ...flow.nodes.map((n) => `  ${key.get(n.id)}["${text(n)}"]`),
+    ...flow.edges.filter((e) => key.has(e.from) && key.has(e.to)).map((e) => `  ${key.get(e.from)} ${arrow(e)} ${key.get(e.to)}`),
+  ].join('\n');
+}
+
+export async function copyMermaid(flow: SavedFlow) {
+  await vscode.env.clipboard.writeText('```mermaid\n' + mermaid(flow) + '\n```\n');
+  vscode.window.showInformationMessage('FlowLens: Mermaid diagram copied — paste it into a PR, issue or Markdown doc.');
+}
+
+export async function savePng(dataUrl: string) {
+  const root = workspaceRoot();
+  const target = await vscode.window.showSaveDialog({ defaultUri: root && vscode.Uri.joinPath(root, 'flow.png'), filters: { Image: ['png'] } });
+  if (target) await vscode.workspace.fs.writeFile(target, Buffer.from(dataUrl.split(',')[1], 'base64'));
+}
+
+export async function askAi(flow: SavedFlow, mode: 'explain' | 'ask') {
+  const question =
+    mode === 'explain'
+      ? 'Explain this flow step by step: what happens from the first method to the last, and why. Point out anything risky or surprising.'
+      : await vscode.window.showInputBox({ prompt: 'Ask a question about the flow on screen' });
+  if (!question) return;
+
+  const prompt = [
+    'You are helping a developer understand how a request flows through their code.',
+    'Call graph (Mermaid). Dotted "message" edges are MediatR-style dispatch; dashed edges go through an interface; times are from a recorded run.',
+    '```mermaid\n' + mermaid(flow) + '\n```',
+    'Code of each method:',
+    ...flow.nodes
+      .filter((n) => n.code)
+      .map((n) => `### ${n.name} (${vscode.workspace.asRelativePath(vscode.Uri.parse(n.uri))}:${n.range.start + 1})\n\`\`\`\n${n.code.split('\n').slice(0, 80).join('\n')}\n\`\`\``),
+    `Question: ${question}`,
+  ].join('\n\n');
+
+  const [model] = await vscode.lm.selectChatModels();
+  if (!model) {
+    await vscode.env.clipboard.writeText(prompt);
+    vscode.window.showInformationMessage(
+      'FlowLens: this editor gives extensions no AI model. The prompt (diagram + code) is copied — paste it into your AI chat.',
+    );
+    return;
+  }
+  try {
+    const answer = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `FlowLens: asking ${model.name}…`, cancellable: true },
+      async (_, token) => {
+        const res = await model.sendRequest([vscode.LanguageModelChatMessage.User(prompt)], {}, token);
+        let text = '';
+        for await (const chunk of res.text) text += chunk;
+        return text;
+      },
+    );
+    const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content: `# ${question}\n\n${answer}` });
+    vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+  } catch (e) {
+    vscode.window.showErrorMessage(`FlowLens: AI request failed: ${e instanceof Error ? e.message : e}`);
+  }
+}

@@ -1,0 +1,101 @@
+import * as vscode from 'vscode';
+import { rootAt, unwrap } from './graph';
+
+export type EntryPoint = {
+  label: string;
+  description: string;
+  uri: vscode.Uri;
+  pos: vscode.Position;
+  /** method: declared at pos · handlerRef: pos is a reference to the handler · inline: lambda, use enclosing method */
+  kind: 'method' | 'handlerRef' | 'inline';
+};
+
+// Annotation above a method (or above a class, where it sets the route prefix): [verb, route].
+const annotations = [
+  /\[Http(Get|Post|Put|Delete|Patch)(?:\(\s*"([^"]*)")?/, // ASP.NET
+  /\[(Route)\(\s*"([^"]*)"/, // ASP.NET
+  /@(Get|Post|Put|Delete|Patch|Request)Mapping(?:\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)")?/, // Spring
+  /@\w+\.(get|post|put|delete|patch|route|api_route)\(\s*['"]([^'"]*)['"]/, // Flask, FastAPI
+];
+// Route registration call: [verb, route], handler expression follows the match.
+const routeCalls = [
+  /\.Map(Get|Post|Put|Delete|Patch)\(\s*"([^"]*)"\s*,\s*/, // ASP.NET minimal APIs
+  /\.(HandleFunc|Handle|Get|Post|Put|Delete|Patch|GET|POST|PUT|DELETE|PATCH|get|post|put|delete|patch|all)\(\s*['"`]((?:[A-Z]+ )?\/[^'"`]*)['"`]\s*,\s*/, // Go, Express
+];
+const classDecl = /\b(?:class|object|struct)\s+(\w+)/;
+const handlerName = /^[\w.]+(?=\s*[,)])/;
+const methodName = /(\w+)\s*(?:<[^>()]*>)?\s*\(/;
+
+const label = (verb: string, route: string) => `${/^(get|post|put|delete|patch)$/i.test(verb) ? verb.toUpperCase() + ' ' : ''}${route}`;
+const joinRoute = (...parts: (string | undefined)[]) => {
+  const route = parts.filter(Boolean).join('/').replace(/\/+/g, '/');
+  return /^([A-Z]+ )?\//.test(route) ? route : '/' + route;
+};
+
+export async function findEntryPoints(): Promise<EntryPoint[]> {
+  const files = await vscode.workspace.findFiles(
+    '**/*.{cs,go,ts,tsx,js,mjs,py,java,kt}',
+    '{**/bin/**,**/obj/**,**/vendor/**,**/node_modules/**,**/dist/**,**/out/**,**/build/**,**/target/**,**/.venv/**,**/venv/**,**/*_test.go,**/*.test.*,**/*.spec.*,**/*.d.ts,**/*.min.js}',
+  );
+  const entries: EntryPoint[] = [];
+
+  for (const uri of files) {
+    const lines = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri)).split('\n');
+    let pendingPrefix = '';
+    let prefix = '';
+    let cls = '';
+
+    lines.forEach((text, i) => {
+      const c = text.match(classDecl);
+      if (c) {
+        cls = c[1];
+        prefix = pendingPrefix.replace('[controller]', cls.replace(/Controller$/, ''));
+        pendingPrefix = '';
+      }
+
+      for (const re of routeCalls) {
+        const m = text.match(re);
+        if (!m) continue;
+        const start = m.index! + m[0].length;
+        const handler = text.slice(start).match(handlerName)?.[0];
+        entries.push({
+          label: label(m[1], joinRoute(m[2])),
+          description: handler ?? '(inline handler)',
+          uri,
+          pos: new vscode.Position(i, start + (handler ? handler.lastIndexOf('.') + 1 : 0)),
+          kind: handler ? 'handlerRef' : 'inline',
+        });
+        break;
+      }
+
+      const annotation = annotations.map((re) => text.match(re)).find(Boolean);
+      const isGrpc = text.includes('ServerCallContext') && /\boverride\b/.test(text);
+      if (!annotation && !isGrpc) return;
+      const j = isGrpc ? i : lines.findIndex((l, k) => k > i && l.trim() !== '' && !/^[@[]/.test(l.trim()));
+      if (j < 0) return;
+      if (annotation && classDecl.test(lines[j])) {
+        pendingPrefix = annotation[2] ?? '';
+        return;
+      }
+      const name = lines[j].match(methodName);
+      if (!name || entries.some((e) => e.uri === uri && e.pos.line === j)) return;
+      entries.push({
+        label: annotation ? label(annotation[1], joinRoute(prefix, annotation[2])) : `gRPC ${cls}.${name[1]}`,
+        description: cls ? `${cls}.${name[1]}` : name[1],
+        uri,
+        pos: new vscode.Position(j, name.index!),
+        kind: 'method',
+      });
+    });
+  }
+  return entries;
+}
+
+export async function resolveEntry(e: EntryPoint) {
+  let { uri, pos } = e;
+  if (e.kind === 'handlerRef') {
+    const [def] = (await vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[]>('vscode.executeDefinitionProvider', uri, pos)) ?? [];
+    if (def) ({ uri, pos } = unwrap(def));
+  }
+  return rootAt(uri, pos, e.kind === 'inline');
+}
