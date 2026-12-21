@@ -56,7 +56,7 @@ type BoxData = MethodNode & {
   frameLine?: number;
   topFrame: boolean;
   paused: boolean;
-  color?: string;
+  colors: string[]; // one per thread that passes through this box
   onToggle: () => void;
 };
 type Box = Node<BoxData, 'method'>;
@@ -64,7 +64,7 @@ type Box = Node<BoxData, 'method'>;
 function MethodBox({ data: d }: NodeProps<Box>) {
   const cls = ['box', d.paused && 'paused', d.external && 'external', d.spanOnly && 'span'].filter(Boolean).join(' ');
   return (
-    <div className={cls} style={d.color ? { borderColor: d.color } : undefined}>
+    <div className={cls} style={d.colors.length ? { borderColor: d.colors[0] } : undefined}>
       <Handle type="target" position={Position.Top} />
       <div
         className="header"
@@ -76,6 +76,7 @@ function MethodBox({ data: d }: NodeProps<Box>) {
           {d.name}
           <span className="detail"> {d.detail}</span>
         </span>
+        {d.colors.length > 1 && d.colors.map((c) => <span key={c} className="swatch" style={{ background: c }} />)}
         {d.timing && <span className="timing">{d.timing}</span>}
         {!d.external && !d.spanOnly && (
           <button onClick={d.onToggle} title={d.expanded ? 'Collapse' : 'Show calls'}>
@@ -92,8 +93,8 @@ function MethodBox({ data: d }: NodeProps<Box>) {
               <div key={i} className={lineCls}>
                 <span
                   className={d.bps.has(`${d.uri}#${line}`) ? 'ln bp' : 'ln'}
-                  title="Toggle breakpoint"
-                  onClick={() => vscode.postMessage({ type: 'breakpoint:toggle', uri: d.uri, line })}
+                  title={d.spanOnly ? undefined : 'Toggle breakpoint'}
+                  onClick={() => !d.spanOnly && vscode.postMessage({ type: 'breakpoint:toggle', uri: d.uri, line })}
                 >
                   {line + 1}
                 </span>
@@ -137,10 +138,11 @@ function Flow() {
       systemDark.removeEventListener('change', update);
     };
   }, []);
-  const scheme = theme === 'auto' ? (systemDark.matches ? 'dark' : 'light') : theme;
-  // Keep the editor's own colours when they already match; otherwise use FlowLens' palette.
+  // Auto follows the editor; hosts that don't pass the editor's colours (Visual Studio, JetBrains) follow the computer.
   const editorScheme = document.body.classList.contains('vscode-light') ? 'light' : 'dark';
   const editorColors = !!getComputedStyle(document.documentElement).getPropertyValue('--vscode-editor-background');
+  const scheme = theme !== 'auto' ? theme : editorColors ? editorScheme : systemDark.matches ? 'dark' : 'light';
+  // Keep the editor's own colours when they already match; otherwise use FlowLens' palette.
   const themeClass = editorColors && scheme === editorScheme ? 'flowlens' : `flowlens fl-${scheme}`;
 
   useEffect(() => {
@@ -236,7 +238,8 @@ function Flow() {
 
   const flowNodes: Box[] = Object.entries(layout.pos).map(([id, position]) => {
     const n = nodes[id];
-    const t = paths.findIndex((p) => p.has(id));
+    const onThreads = paths.flatMap((p, i) => (p.has(id) ? [i] : []));
+    const t = onThreads[0] ?? -1;
     const frame = shownThreads[t]?.frames.find((f) => f.id === id);
     return {
       id,
@@ -252,7 +255,7 @@ function Flow() {
         frameLine: frame?.line,
         topFrame: shownThreads[t]?.frames[0]?.id === id,
         paused: threads[0]?.frames[0]?.id === id,
-        color: t >= 0 ? threadColor(t) : undefined,
+        colors: onThreads.map(threadColor),
         onToggle: () => toggle(n),
       },
     };
@@ -347,7 +350,7 @@ function Flow() {
           Ask…
         </button>
         <button
-          title={theme === 'auto' ? 'Theme: follows your computer (click to change)' : `Theme: ${theme} (click to change)`}
+          title={theme === 'auto' ? 'Theme: follows your editor (click to change)' : `Theme: ${theme} (click to change)`}
           onClick={() => {
             const next = THEMES[theme][1];
             localStorage.setItem('flowlens.theme', next);

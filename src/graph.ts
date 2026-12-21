@@ -4,6 +4,8 @@ import type { CallEdge, MethodNode } from './types';
 const cmd = vscode.commands.executeCommand;
 export const methodKinds = [vscode.SymbolKind.Method, vscode.SymbolKind.Function, vscode.SymbolKind.Constructor];
 const typeKinds = [vscode.SymbolKind.Class, vscode.SymbolKind.Struct];
+// Roslyn reports reads of these as outgoing "calls".
+const dataKinds = [vscode.SymbolKind.Field, vscode.SymbolKind.Property, vscode.SymbolKind.EnumMember];
 const messageCall = /\.(?:Send|Publish)(?:Async)?\s*(?:<[^>]*>)?\s*\(\s*(?:new\s+)?/g;
 
 export const unwrap = (loc: vscode.Location | vscode.LocationLink) =>
@@ -31,10 +33,13 @@ async function toNode(item: vscode.CallHierarchyItem): Promise<MethodNode> {
     isInterface = inInterface(symbols);
   }
 
+  // C#: "GetWallet(System.Threading.CancellationToken)" in "Api.Payouts.PayoutsController" → "PayoutsController.GetWallet".
+  const type = item.uri.path.endsWith('.cs') ? item.detail?.match(/(\w+)(<.*>)?$/)?.[1] : undefined;
+  const name = item.name.replace(/\(.*$/s, '');
   const node: MethodNode = {
     id,
-    name: item.name,
-    detail: item.detail ?? '',
+    name: type && type !== name ? `${type}.${name}` : name,
+    detail: type ? '' : item.detail ?? '',
     uri: item.uri.toString(),
     range: { start: item.range.start.line, end: item.range.end.line },
     code,
@@ -167,6 +172,7 @@ export async function expand(id: string) {
 
   const calls = (await cmd<vscode.CallHierarchyOutgoingCall[]>('vscode.provideOutgoingCalls', item)) ?? [];
   for (const call of calls) {
+    if (dataKinds.includes(call.to.kind)) continue;
     let target = await toNode(call.to);
     let viaInterface = false;
     if (target.isInterface) {
@@ -181,14 +187,15 @@ export async function expand(id: string) {
   }
 
   if (item.uri.path.endsWith('.cs')) {
-    for (const [i, text] of node.code.split('\n').entries()) {
-      const line = node.range.start + i;
-      for (const m of text.matchAll(messageCall)) {
-        for (const handler of await messageHandlers(item.uri, new vscode.Position(line, m.index + m[0].length))) {
-          const target = await toNode(handler);
-          nodes.push(target);
-          edges.push({ from: id, to: target.id, callSiteLines: [line], viaMessage: true });
-        }
+    // Match across lines: `.Send(` is often followed by the message on the next line.
+    for (const m of node.code.matchAll(messageCall)) {
+      const before = node.code.slice(0, m.index + m[0].length).split('\n');
+      const arg = new vscode.Position(node.range.start + before.length - 1, before.at(-1)!.length);
+      const line = node.range.start + node.code.slice(0, m.index).split('\n').length - 1;
+      for (const handler of await messageHandlers(item.uri, arg)) {
+        const target = await toNode(handler);
+        nodes.push(target);
+        edges.push({ from: id, to: target.id, callSiteLines: [line], viaMessage: true });
       }
     }
   }

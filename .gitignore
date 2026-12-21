@@ -1,6 +1,7 @@
 node_modules
 dist
 *.vsix
+!releases/flowlens.vsix
 bin
 obj
 .gradle

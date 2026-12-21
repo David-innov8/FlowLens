@@ -23,6 +23,8 @@ const routeCalls = [
   /\.(HandleFunc|Handle|Get|Post|Put|Delete|Patch|GET|POST|PUT|DELETE|PATCH|get|post|put|delete|patch|all)\(\s*['"`]((?:[A-Z]+ )?\/[^'"`]*)['"`]\s*,\s*/, // Go, Express
 ];
 const classDecl = /\b(?:class|object|struct)\s+(\w+)/;
+const mapHub = /\.MapHub<(\w+)>\(\s*"([^"]*)"/;
+const hubMethod = /^\s*public\s+(?!class\b|static\b|override\b)[\w<>[\],?\s]+?\s(\w+)\s*\(/;
 const handlerName = /^[\w.]+(?=\s*[,)])/;
 const methodName = /(\w+)\s*(?:<[^>()]*>)?\s*\(/;
 
@@ -38,19 +40,30 @@ export async function findEntryPoints(): Promise<EntryPoint[]> {
     '{**/bin/**,**/obj/**,**/vendor/**,**/node_modules/**,**/dist/**,**/out/**,**/build/**,**/target/**,**/.venv/**,**/venv/**,**/*_test.go,**/*.test.*,**/*.spec.*,**/*.d.ts,**/*.min.js}',
   );
   const entries: EntryPoint[] = [];
+  const hubRoutes = new Map<string, string>();
 
   for (const uri of files) {
     const lines = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri)).split('\n');
     let pendingPrefix = '';
     let prefix = '';
     let cls = '';
+    let isHub = false;
 
     lines.forEach((text, i) => {
       const c = text.match(classDecl);
       if (c) {
         cls = c[1];
+        isHub = /:\s*Hub\b/.test(text);
         prefix = pendingPrefix.replace('[controller]', cls.replace(/Controller$/, ''));
         pendingPrefix = '';
+      }
+
+      const hub = text.match(mapHub);
+      if (hub) hubRoutes.set(hub[1], hub[2]);
+      const hm = isHub && text.match(hubMethod);
+      if (hm && hm[1] !== cls) {
+        entries.push({ label: 'HUB', description: `${cls}.${hm[1]}`, uri, pos: new vscode.Position(i, text.search(new RegExp(`\\b${hm[1]}\\s*\\(`))), kind: 'method' });
+        return;
       }
 
       for (const re of routeCalls) {
@@ -87,6 +100,12 @@ export async function findEntryPoints(): Promise<EntryPoint[]> {
         kind: 'method',
       });
     });
+  }
+  // SignalR: "HUB /hubs/chat SendMessage" once MapHub<ChatHub>("/hubs/chat") is known.
+  for (const e of entries) {
+    if (e.label !== 'HUB') continue;
+    const [hubClass, method] = e.description.split('.');
+    e.label = `HUB ${hubRoutes.get(hubClass) ?? hubClass} ${method}`;
   }
   return entries;
 }

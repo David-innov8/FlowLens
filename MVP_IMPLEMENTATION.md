@@ -139,6 +139,25 @@ All hosts reuse the same diagram bundle (`dist/webview.js` + `webview.css`). `we
 - JetBrains: any language whose plugin builds PSI (Java, Kotlin, Go, Python, JS/TS, Rust). Functions are detected by PSI class name. Rider C# is **not** supported (C# lives in Rider's .NET backend). AI = prompt to clipboard. No entry points / recording yet.
 - Saved `.flowlens.json` files use project-relative paths in every editor, so they open across editors.
 
+## Testing-ground feedback (real backend, 206 endpoints)
+
+Fixed:
+- Field/property/enum reads no longer show as call boxes; MediatR `Send(` split across lines now links.
+- Inline `Program.cs` routes open the route with a clear message.
+- Short C# box names (`PayoutsController.GetWallet`).
+- Threads sharing a box show one coloured dot per thread.
+- Recording lists/counts only real HTTP requests; one box per SQL query with the SQL inside; `Copy .NET Recording Setup` (OTel + MediatR span behavior, compile-checked).
+- "Auto" theme follows the editor in VS Code.
+- `▶ Flow` CodeLens, SignalR hub entry points, "Find <language> extension" button, getting-started walkthrough.
+
+Open tickets:
+- Inline `Program.cs` route lambdas as real boxes.
+- Recording: fill handler/service boxes from code when the app has no handler spans.
+- Breakpoint in a lambda after `await` (GetAllCategoriesQueryHandler) never showed a pause — investigate.
+- Verify debugging in Cursor (Microsoft C# debugger is VS Code-only).
+- Publish to Open VSX + VS Code Marketplace (needs tokens).
+- Measure panel smoothness at ~200 boxes.
+
 ## Known MVP Limits
 
 - Node ids use line numbers → editing files while the diagram is open can make it stale. Reopen to refresh.

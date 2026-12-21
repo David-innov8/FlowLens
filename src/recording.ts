@@ -52,13 +52,14 @@ export async function traceFlow(spans: Span[]): Promise<SavedFlow> {
   const roots: string[] = [];
 
   for (const s of sorted) {
+    const sql = String(s.attrs['db.query.text'] ?? s.attrs['db.statement'] ?? '');
     const node = (await spanMethod(s, entries)) ?? {
-      id: `span:${s.name}`,
+      id: `span:${s.name}:${sql}`, // one box per distinct query, not one per database
       name: s.name,
-      detail: String(s.attrs['db.system'] ?? s.attrs['server.address'] ?? s.attrs['service.name'] ?? ''),
+      detail: String(s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? s.attrs['service.name'] ?? ''),
       uri: '',
       range: { start: 0, end: 0 },
-      code: '',
+      code: sql,
       external: false,
       isInterface: false,
       spanOnly: true,
@@ -84,6 +85,58 @@ export async function traceFlow(spans: Span[]): Promise<SavedFlow> {
     pinned: roots.slice(1),
   };
 }
+
+/** A trace that started as an incoming HTTP request — not a health check, background job or outgoing call. */
+export function isRequest(spans: Span[]) {
+  const ids = new Set(spans.map((s) => s.spanId));
+  const root = spans.find((s) => !ids.has(s.parentId));
+  const a = root?.attrs ?? {};
+  const path = String(a['http.route'] ?? a['url.path'] ?? a['http.target'] ?? '');
+  const server = a['http.route'] !== undefined || (path !== '' && a['url.full'] === undefined);
+  return server && !/(^|\/)(health\w*|healthz|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
+}
+
+export const dotnetSetup = `// FlowLens recording setup for ASP.NET Core (Development only).
+// dotnet add package OpenTelemetry.Extensions.Hosting
+// dotnet add package OpenTelemetry.Instrumentation.AspNetCore
+// dotnet add package OpenTelemetry.Exporter.OpenTelemetryProtocol
+// SQL boxes — EF Core: dotnet add package OpenTelemetry.Instrumentation.EntityFrameworkCore --prerelease
+//             Postgres: dotnet add package Npgsql.OpenTelemetry (then .AddNpgsql() instead)
+
+// Top of Program.cs:
+//   using MediatR; using OpenTelemetry.Resources; using OpenTelemetry.Trace;
+
+// Program.cs, after builder is created:
+if (builder.Environment.IsDevelopment())
+    builder.Services.AddOpenTelemetry()
+        .ConfigureResource(r => r.AddService(builder.Environment.ApplicationName))
+        .WithTracing(t => t
+            .AddSource("FlowLens")
+            .AddAspNetCoreInstrumentation()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddOtlpExporter(o =>
+            {
+                o.Endpoint = new Uri("http://localhost:4318/v1/traces");
+                o.Protocol = OpenTelemetry.Exporter.OtlpExportProtocol.HttpProtobuf;
+            }));
+
+// MediatR: one span per handler, so recordings show controller → handler → services → SQL.
+builder.Services.AddTransient(typeof(IPipelineBehavior<,>), typeof(FlowLensBehavior<,>));
+
+// End of Program.cs (after app.Run()) or its own file:
+public sealed class FlowLensBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull
+{
+    static readonly System.Diagnostics.ActivitySource Source = new("FlowLens");
+
+    public async Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken ct)
+    {
+        using var span = Source.StartActivity(typeof(TRequest).Name);
+        span?.SetTag("code.function", "Handle");
+        span?.SetTag("code.namespace", typeof(TRequest).Name + "Handler"); // assumes the XHandler naming convention
+        return await next();
+    }
+}
+`;
 
 export const traceLabel = (spans: Span[]) => {
   const root = spans.reduce((a, b) => (a.start <= b.start ? a : b));

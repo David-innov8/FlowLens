@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry } from './entrypoints';
-import { expand, known, localFile, methodAt, rootAt } from './graph';
+import { expand, known, localFile, methodAt, methodKinds, rootAt } from './graph';
 import { startRecording, stopRecording, traces } from './otlp';
-import { traceFlow, traceLabel } from './recording';
+import { dotnetSetup, isRequest, traceFlow, traceLabel } from './recording';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
@@ -25,9 +25,11 @@ const sendBreakpoints = () =>
 export function activate(ctx: vscode.ExtensionContext) {
   const open = (msg: ToWebview | undefined) => {
     if (!msg) {
-      vscode.window.showWarningMessage(
-        'FlowLens: no method found here. Put the cursor on a method, and make sure the language extension (C# v2.140+, Go, TypeScript, Python, Java, …) is installed.',
-      );
+      const lang = vscode.window.activeTextEditor?.document.languageId ?? '';
+      const name = { csharp: 'C#', go: 'Go', python: 'Python', java: 'Java', kotlin: 'Kotlin', rust: 'Rust' }[lang] ?? lang;
+      vscode.window
+        .showWarningMessage(`FlowLens: no method found here. Put the cursor inside a method. If it still fails, the ${name} extension may be missing.`, `Find ${name} extension`)
+        .then((choice) => choice && vscode.commands.executeCommand('workbench.extensions.search', name));
       return;
     }
     initial = msg;
@@ -50,18 +52,47 @@ export function activate(ctx: vscode.ExtensionContext) {
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
   status.command = 'flowlens.showRecording';
   status.tooltip = 'FlowLens is recording OpenTelemetry traces — click to open one';
+  const requests = () => [...traces.values()].filter(isRequest);
   const updateStatus = () => {
-    status.text = `$(record) FlowLens: ${traces.size} request${traces.size === 1 ? '' : 's'}`;
+    const n = requests().length;
+    status.text = `$(record) FlowLens: ${n} request${n === 1 ? '' : 's'}`;
     status.show();
+  };
+  const copySetup = async () => {
+    await vscode.env.clipboard.writeText(dotnetSetup);
+    vscode.window.showInformationMessage('FlowLens: .NET OpenTelemetry setup copied — paste it into Program.cs.');
   };
 
   ctx.subscriptions.push(
     status,
     { dispose: stopRecording },
-    vscode.commands.registerCommand('flowlens.showFlow', async () => {
+    vscode.commands.registerCommand('flowlens.showFlow', async (uri?: vscode.Uri, pos?: vscode.Position) => {
       const editor = vscode.window.activeTextEditor;
       known.clear();
-      openRoot(editor && (await rootAt(editor.document.uri, editor.selection.active)));
+      if (uri && pos) openRoot(await rootAt(uri, pos));
+      else openRoot(editor && (await rootAt(editor.document.uri, editor.selection.active)));
+    }),
+    vscode.commands.registerCommand('flowlens.copyDotnetSetup', copySetup),
+    // "▶ Flow" above controller actions, handlers, hub methods and Go HTTP handlers.
+    vscode.languages.registerCodeLensProvider(['csharp', 'go', 'typescript', 'javascript', 'python', 'java', 'kotlin'], {
+      async provideCodeLenses(doc) {
+        if (!vscode.workspace.getConfiguration('flowlens').get('codeLens', true)) return [];
+        const symbols = (await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', doc.uri)) ?? [];
+        const lenses: vscode.CodeLens[] = [];
+        const walk = (syms: vscode.DocumentSymbol[], owner: string) => {
+          for (const s of syms) {
+            const entry =
+              /(Controller|Handler|Hub|Consumer|Endpoints?)$/.test(owner) ||
+              /^Handle\w*$/.test(s.name.replace(/\(.*/, '')) ||
+              /http\.ResponseWriter|\*gin\.Context|echo\.Context|\*fiber\.Ctx/.test(doc.lineAt(s.selectionRange.start.line).text);
+            if (methodKinds.includes(s.kind) && entry)
+              lenses.push(new vscode.CodeLens(s.selectionRange, { title: '▶ Flow', command: 'flowlens.showFlow', arguments: [doc.uri, s.selectionRange.start] }));
+            walk(s.children, s.name);
+          }
+        };
+        walk(symbols, '');
+        return lenses;
+      },
     }),
     vscode.commands.registerCommand('flowlens.showEntryPoints', async () => {
       const entries = await vscode.window.withProgress(
@@ -78,7 +109,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       );
       if (!pick) return;
       known.clear();
-      openRoot(await resolveEntry(pick.e));
+      const root = await resolveEntry(pick.e);
+      if (!root && pick.e.kind === 'inline') {
+        vscode.window.showTextDocument(pick.e.uri, { selection: new vscode.Range(pick.e.pos, pick.e.pos) });
+        vscode.window.showInformationMessage(`FlowLens: ${pick.e.label} is an inline lambda outside any method (e.g. top-level Program.cs), so there is no method box to start from.`);
+        return;
+      }
+      openRoot(root);
     }),
     vscode.commands.registerCommand('flowlens.startRecording', async () => {
       const port = vscode.workspace.getConfiguration('flowlens').get('recording.port', 4318);
@@ -89,18 +126,26 @@ export function activate(ctx: vscode.ExtensionContext) {
         return;
       }
       updateStatus();
-      vscode.window.showInformationMessage(
+      const choice = await vscode.window.showInformationMessage(
         `FlowLens is recording. Send your app's OpenTelemetry traces to http://localhost:${port} (OTLP over HTTP, protobuf or JSON).`,
+        'Copy .NET setup',
       );
+      if (choice) copySetup();
     }),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();
       status.hide();
     }),
     vscode.commands.registerCommand('flowlens.showRecording', async () => {
+      const list = requests().reverse();
+      const hidden = traces.size - list.length;
       const pick = await vscode.window.showQuickPick(
-        [...traces.values()].reverse().map((spans) => ({ ...traceLabel(spans), spans })),
-        { placeHolder: traces.size ? 'Pick a recorded request' : 'Nothing recorded yet — run "FlowLens: Start Recording" and send a request' },
+        list.map((spans) => ({ ...traceLabel(spans), spans })),
+        {
+          placeHolder:
+            (list.length ? 'Pick a recorded request' : 'No requests yet — run "FlowLens: Start Recording" and send one') +
+            (hidden ? ` (${hidden} health checks / background jobs hidden)` : ''),
+        },
       );
       if (!pick) return;
       const flow = await vscode.window.withProgress(

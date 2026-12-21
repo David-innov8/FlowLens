@@ -51,6 +51,46 @@
       {
         "command": "flowlens.openFlow",
         "title": "FlowLens: Open Saved Flow"
+      },
+      {
+        "command": "flowlens.copyDotnetSetup",
+        "title": "FlowLens: Copy .NET Recording Setup"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "start",
+        "title": "Get started with FlowLens",
+        "description": "See how a request flows through your code, debug it, and record a real run.",
+        "steps": [
+          {
+            "id": "endpoint",
+            "title": "Pick an endpoint",
+            "description": "List your HTTP, gRPC and SignalR entry points and open one as a diagram.\n[Show Entry Points](command:flowlens.showEntryPoints)",
+            "media": { "markdown": "README.md" },
+            "completionEvents": ["onCommand:flowlens.showEntryPoints"]
+          },
+          {
+            "id": "flow",
+            "title": "Open a flow from code",
+            "description": "Click **▶ Flow** above a controller action or handler, or right-click any method → FlowLens: Show Flow From Here. Click **+** on a box to see what it calls.",
+            "media": { "markdown": "README.md" },
+            "completionEvents": ["onCommand:flowlens.showFlow"]
+          },
+          {
+            "id": "debug",
+            "title": "Set a breakpoint and debug",
+            "description": "Click a line number inside a box to set a breakpoint, then start debugging. When it pauses, the path lights up — one colour per thread.",
+            "media": { "markdown": "README.md" }
+          },
+          {
+            "id": "record",
+            "title": "Record a real request",
+            "description": "Start the receiver, add OpenTelemetry to your app, send a request, then open it.\n[Copy .NET Setup](command:flowlens.copyDotnetSetup)\n[Start Recording](command:flowlens.startRecording)",
+            "media": { "markdown": "README.md" },
+            "completionEvents": ["onCommand:flowlens.startRecording"]
+          }
+        ]
       }
     ],
     "menus": {
@@ -69,6 +109,11 @@
           "type": "number",
           "default": 4318,
           "description": "Port for the local OTLP/HTTP receiver used by \"Start Recording\". 4318 is the OpenTelemetry default."
+        },
+        "flowlens.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show \"▶ Flow\" above controller actions, handlers and hub methods."
         }
       }
     }
@@ -79,6 +124,7 @@
     "typecheck": "tsc --noEmit",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --no-dependencies",
+    "release": "mkdir -p releases && vsce package --no-dependencies -o releases/flowlens.vsix",
     "publish:ovsx": "ovsx publish --no-dependencies"
   },
   "dependencies": {
