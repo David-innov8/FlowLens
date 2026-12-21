@@ -1,0 +1,52 @@
+{
+  "name": "flowlens",
+  "displayName": "FlowLens",
+  "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
+  "version": "0.0.1",
+  "publisher": "frenzy",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Visualization"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "flowlens.showFlow",
+        "title": "FlowLens: Show Flow From Here"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "flowlens.showFlow",
+          "when": "editorLangId == csharp || editorLangId == go",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "npx @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@dagrejs/dagre": "^3.1.5",
+    "@xyflow/react": "^13.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  }
+}
