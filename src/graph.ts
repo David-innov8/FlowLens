@@ -8,7 +8,7 @@ const typeKinds = [vscode.SymbolKind.Class, vscode.SymbolKind.Struct];
 // Roslyn reports reads of these as outgoing "calls".
 const dataKinds = [vscode.SymbolKind.Field, vscode.SymbolKind.Property, vscode.SymbolKind.EnumMember];
 const messageCall = /\.(?:Send|Publish)(?:Async)?\s*(?:<[^>]*>)?\s*\(\s*(?:new\s+)?/g;
-const eventInvoke = /(\w+)\s*\?\.\s*Invoke\s*\(/g;
+const eventInvoke = /(\w+)\s*(?:\?\.\s*Invoke|\.OnNext)\s*\(/g;
 const httpCall =
   /(?:\b(?:fetch|axios)\s*\(\s*|\.(Get|Post|Put|Delete|Patch)(?:FromJson|AsJson|String|ByteArray|Stream)?(?:Async)?\s*(?:<[^>]*>)?\s*\(\s*)[$@f]?["'`]((?:https?:\/\/[^/"'`]+)?\/[^"'`\s?]*)["'`]/gi;
 
@@ -132,6 +132,33 @@ export async function methodAt(uri: vscode.Uri, line: number): Promise<MethodNod
 export async function rootAt(uri: vscode.Uri, pos: vscode.Position, enclosing = false) {
   const [item] = enclosing ? [] : ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? []);
   return item ? toNode(item) : methodAt(uri, pos.line);
+}
+
+// "PayoutsController.GetWallet", "GetWallet(CancellationToken)", "(*API).Login" → "GetWallet" / "Login"
+const baseName = (s: string) => s.match(/(\w+)(?:<[^>]*>)?\s*(?:\([^()]*\))?$/)?.[1] ?? s;
+
+/** Finds boxes again by method name after their file changed (closest match to the old line). Unfound boxes are left out. */
+export async function relocate(nodes: MethodNode[]) {
+  metaCache = undefined;
+  const moved: { from: string; node: MethodNode }[] = [];
+  for (const uri of new Set(nodes.filter((n) => n.uri && !n.spanOnly).map((n) => n.uri))) {
+    const u = vscode.Uri.parse(uri);
+    for (const [id, k] of known) if (k.node.uri === uri) known.delete(id);
+    const methods: vscode.DocumentSymbol[] = [];
+    const walk = (syms: vscode.DocumentSymbol[] = []) =>
+      syms.forEach((s) => {
+        if (methodKinds.includes(s.kind)) methods.push(s);
+        walk(s.children);
+      });
+    walk(await Promise.resolve(cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', u)).catch(() => []));
+    for (const n of nodes.filter((x) => x.uri === uri)) {
+      const dist = (s: vscode.DocumentSymbol) => Math.abs(s.range.start.line - n.range.start);
+      const best = methods.filter((s) => baseName(s.name) === baseName(n.name)).sort((a, b) => dist(a) - dist(b))[0];
+      const [item] = best ? ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', u, best.selectionRange.start)) ?? []) : [];
+      if (item) moved.push({ from: n.id, node: { ...(await toNode(item)), pipeline: n.pipeline, timing: n.timing } });
+    }
+  }
+  return moved;
 }
 
 const fileCache = new Map<string, vscode.Uri | undefined>();
@@ -349,7 +376,7 @@ export async function expand(id: string) {
         }
       }
     }
-    // C# events: `Something?.Invoke(...)` → methods subscribed with `+= Handler`.
+    // C# events / Rx: `Something?.Invoke(...)` or `subject.OnNext(...)` → methods subscribed with `+= Handler` or `.Subscribe(Handler)`.
     for (const m of node.code.matchAll(eventInvoke)) {
       const before = node.code.slice(0, m.index).split('\n');
       const pos = new vscode.Position(node.range.start + before.length - 1, before.at(-1)!.length);
@@ -358,7 +385,7 @@ export async function expand(id: string) {
       for (const ref of (await cmd<vscode.Location[]>('vscode.executeReferenceProvider', ev.uri, ev.pos)) ?? []) {
         const refDoc = await vscode.workspace.openTextDocument(ref.uri);
         const text = refDoc.lineAt(ref.range.start.line).text;
-        const sub = text.match(/\+=\s*(?:new\s+[\w<>]+\s*\(\s*)?([\w.]+)/);
+        const sub = text.match(/(?:\+=|\.Subscribe\s*\()\s*(?:new\s+[\w<>]+\s*\(\s*)?([\w.]+)(?![\w.]|\s*=>)/);
         if (!sub) continue;
         const col = text.indexOf(sub[1], sub.index!) + sub[1].lastIndexOf('.') + 1;
         const target = await rootAt(ref.uri, new vscode.Position(ref.range.start.line, col));

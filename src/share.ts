@@ -1,5 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { relocate } from './graph';
+import { log } from './log';
 import type { MethodNode, SavedFlow } from './types';
 
 const workspaceRoot = () => vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -34,14 +36,23 @@ export async function saveFlow(flow: SavedFlow) {
 export async function loadFlow() {
   const [file] = (await vscode.window.showOpenDialog({ defaultUri: workspaceRoot(), filters: { FlowLens: ['json'] } })) ?? [];
   if (!file) return;
-  const flow = JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(file)).toString()) as SavedFlow;
+  const saved = JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(file)).toString()) as SavedFlow;
   const folders = vscode.workspace.workspaceFolders ?? [];
   const base = workspaceRoot() ?? vscode.Uri.joinPath(file, '..');
-  return mapUris(flow, (p) => {
+  const flow = mapUris(saved, (p) => {
     if (path.isAbsolute(p)) return vscode.Uri.file(p).toString();
     const hit = folders.find((f) => p.startsWith(`${f.name}/`));
     return (hit ? vscode.Uri.joinPath(hit.uri, p.slice(hit.name.length + 1)) : vscode.Uri.joinPath(base, p)).toString();
   });
+  // Code may have moved since saving: find each method again by name, then rebuild ids from the new lines.
+  const found = new Map((await relocate(flow.nodes)).map((m) => [m.from, m.node]));
+  const lost = flow.nodes.filter((n) => n.uri && !n.spanOnly && !n.pipeline && !n.external && !found.has(n.id));
+  log.info(`opened ${vscode.workspace.asRelativePath(file)}: ${found.size} boxes found, ${lost.length} not found`);
+  if (lost.length)
+    vscode.window.showWarningMessage(
+      `FlowLens: ${lost.length} box(es) no longer match the code (renamed or deleted?) and show the saved version: ${lost.map((n) => n.name).join(', ')}`,
+    );
+  return mapUris({ ...flow, nodes: flow.nodes.map((n) => (found.has(n.id) ? { ...found.get(n.id)!, id: n.id } : n)) }, (u) => u);
 }
 
 export function mermaid(flow: SavedFlow) {
@@ -68,6 +79,10 @@ export async function savePng(dataUrl: string) {
 }
 
 export async function askAi(flow: SavedFlow, mode: 'explain' | 'ask') {
+  if (!vscode.workspace.getConfiguration('flowlens').get('ai.enabled', true)) {
+    vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so no code is sent anywhere.');
+    return;
+  }
   const question =
     mode === 'explain'
       ? 'Explain this flow step by step: what happens from the first method to the last, and why. Point out anything risky or surprising.'
@@ -106,6 +121,7 @@ export async function askAi(flow: SavedFlow, mode: 'explain' | 'ask') {
     const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content: `# ${question}\n\n${answer}` });
     vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
   } catch (e) {
+    log.error(`AI request failed: ${e}`);
     vscode.window.showErrorMessage(`FlowLens: AI request failed: ${e instanceof Error ? e.message : e}`);
   }
 }

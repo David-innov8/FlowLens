@@ -31,15 +31,10 @@ const MAX_LINES = 20;
 const SCROLLBAR = 16;
 const heightOf = (n: MethodNode) =>
   n.code ? HEADER + Math.min(n.code.split('\n').length, MAX_LINES) * LINE + 8 + SCROLLBAR : HEADER;
-const THREAD_COLORS = [
-  'var(--vscode-charts-orange, orange)',
-  'var(--vscode-charts-blue, #3794ff)',
-  'var(--vscode-charts-green, #89d185)',
-  'var(--vscode-charts-purple, #b180d7)',
-  'var(--vscode-charts-red, #f14c4c)',
-  'var(--vscode-charts-yellow, #cca700)',
-];
+// Okabe–Ito palette: distinguishable with colour blindness. Threads are also numbered, so colour is never the only clue.
+const THREAD_COLORS = ['#E69F00', '#56B4E9', '#009E73', '#CC79A7', '#0072B2', '#D55E00', '#F0E442'];
 const threadColor = (i: number) => THREAD_COLORS[i % THREAD_COLORS.length];
+const canExpand = (n: MethodNode) => !n.external && !n.spanOnly && n.detail !== 'middleware' && n.detail !== 'filter';
 
 type Theme = 'auto' | 'light' | 'dark';
 const THEMES: Record<Theme, [label: string, next: Theme]> = {
@@ -56,15 +51,19 @@ type BoxData = MethodNode & {
   frameLine?: number;
   topFrame: boolean;
   paused: boolean;
-  colors: string[]; // one per thread that passes through this box
+  threads: number[]; // index of each thread that passes through this box
+  focused: boolean;
+  dim: boolean; // doesn't match the search
   onToggle: () => void;
 };
 type Box = Node<BoxData, 'method'>;
 
 function MethodBox({ data: d }: NodeProps<Box>) {
-  const cls = ['box', d.paused && 'paused', d.external && 'external', d.spanOnly && 'span'].filter(Boolean).join(' ');
+  const cls = ['box', d.paused && 'paused', d.external && 'external', d.spanOnly && 'span', d.focused && 'focused', d.dim && 'dim']
+    .filter(Boolean)
+    .join(' ');
   return (
-    <div className={cls} style={d.colors.length ? { borderColor: d.colors[0] } : undefined}>
+    <div className={cls} style={d.threads.length ? { borderColor: threadColor(d.threads[0]) } : undefined}>
       <Handle type="target" position={Position.Top} />
       <div
         className="header"
@@ -76,9 +75,14 @@ function MethodBox({ data: d }: NodeProps<Box>) {
           {d.name}
           <span className="detail"> {d.detail}</span>
         </span>
-        {d.colors.length > 1 && d.colors.map((c) => <span key={c} className="swatch" style={{ background: c }} />)}
+        {d.threads.length > 1 &&
+          d.threads.map((t) => (
+            <span key={t} className="swatch" style={{ background: threadColor(t) }}>
+              {t + 1}
+            </span>
+          ))}
         {d.timing && <span className="timing">{d.timing}</span>}
-        {!d.external && !d.spanOnly && d.detail !== 'middleware' && d.detail !== 'filter' && (
+        {canExpand(d) && (
           <button onClick={d.onToggle} title={d.expanded ? 'Collapse' : 'Show calls'}>
             {d.expanded ? '−' : '+'}
           </button>
@@ -124,8 +128,12 @@ function Flow() {
   const [showPipeline, setShowPipeline] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('flowlens.theme') as Theme) || 'auto');
+  const [ai, setAi] = useState(true);
+  const [query, setQuery] = useState('');
+  const [focus, setFocus] = useState<string>();
   const [, rerender] = useState(0);
   const loaded = useRef(new Set<string>());
+  const hit = useRef(0);
   const flow = useReactFlow();
 
   // Re-render when the computer or the editor switches light/dark.
@@ -173,6 +181,24 @@ function Flow() {
         setPinned((p) => new Set([...p, ...m.threads.flatMap((t) => t.frames.map((f) => f.id))]));
       } else if (m.type === 'debug:clear') {
         setThreads([]);
+      } else if (m.type === 'config') {
+        setAi(m.ai);
+      } else if (m.type === 'graph:refresh') {
+        // Boxes whose method moved get a new id (uri#line): rename them everywhere.
+        const to = new Map(m.moved.map((x) => [x.from, x.node.id]));
+        const id = (x: string) => to.get(x) ?? x;
+        setNodes((ns) => {
+          const next = { ...ns };
+          for (const { from } of m.moved) delete next[from];
+          for (const { from, node } of m.moved) if (ns[from]) next[node.id] = { ...ns[from], id: node.id, range: node.range, code: node.code };
+          return next;
+        });
+        setEdges((es) => Object.fromEntries(Object.values(es).map((e) => [`${id(e.from)}->${id(e.to)}`, { ...e, from: id(e.from), to: id(e.to) }])));
+        setRoot(id);
+        setExpanded((s) => new Set([...s].map(id)));
+        setPinned((s) => new Set([...s].map(id)));
+        setFocus((f) => f && id(f));
+        loaded.current = new Set([...loaded.current].map(id));
       }
     };
     window.addEventListener('message', onMessage);
@@ -247,6 +273,41 @@ function Flow() {
     return ids;
   });
 
+  const q = query.trim().toLowerCase();
+  const matches = q ? Object.keys(layout.pos).filter((id) => `${nodes[id].name} ${nodes[id].detail} ${nodes[id].code}`.toLowerCase().includes(q)) : [];
+  const center = (id: string) => {
+    const p = layout.pos[id];
+    if (p) flow.setCenter(p.x + WIDTH / 2, p.y + heightOf(nodes[id]) / 2, { zoom: flow.getZoom(), duration: 300 });
+  };
+  const goTo = (id: string | undefined) => {
+    if (!id) return;
+    setFocus(id);
+    center(id);
+  };
+
+  // Keyboard: arrows move between boxes, Enter opens the code, + / − expand / collapse.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement).closest('input, textarea, button')) return;
+      const cur = focus && layout.pos[focus] ? focus : undefined;
+      const mid = (id: string) => layout.pos[id].y + heightOf(nodes[id]) / 2;
+      const byX = (a: string, b: string) => layout.pos[a].x - layout.pos[b].x;
+      if (!cur) {
+        if (e.key.startsWith('Arrow') && layout.pos[root]) goTo(root);
+      } else if (e.key === 'ArrowDown') goTo(layout.shownEdges.filter((x) => x.from === cur).map((x) => x.to).sort(byX)[0]);
+      else if (e.key === 'ArrowUp') goTo(layout.shownEdges.find((x) => x.to === cur)?.from);
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const row = Object.keys(layout.pos).filter((id) => Math.abs(mid(id) - mid(cur)) < 1).sort(byX);
+        goTo(row[row.indexOf(cur) + (e.key === 'ArrowLeft' ? -1 : 1)]);
+      } else if (e.key === 'Enter' && !nodes[cur].spanOnly) vscode.postMessage({ type: 'node:open', id: cur });
+      else if (canExpand(nodes[cur]) && ((e.key === '+' && !expanded.has(cur)) || (e.key === '-' && expanded.has(cur)))) toggle(nodes[cur]);
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   const flowNodes: Box[] = Object.entries(layout.pos).map(([id, position]) => {
     const n = nodes[id];
     const onThreads = paths.flatMap((p, i) => (p.has(id) ? [i] : []));
@@ -266,7 +327,9 @@ function Flow() {
         frameLine: frame?.line,
         topFrame: shownThreads[t]?.frames[0]?.id === id,
         paused: threads[0]?.frames[0]?.id === id,
-        colors: onThreads.map(threadColor),
+        threads: onThreads,
+        focused: focus === id,
+        dim: !!q && !matches.includes(id),
         onToggle: () => toggle(n),
       },
     };
@@ -325,8 +388,7 @@ function Flow() {
 
   useEffect(() => {
     const top = threads[0]?.frames[0];
-    const p = top && layout.pos[top.id];
-    if (p) flow.setCenter(p.x + WIDTH / 2, p.y + heightOf(nodes[top.id]) / 2, { zoom: flow.getZoom(), duration: 300 });
+    if (top) center(top.id);
   }, [threads]);
 
   return (
@@ -340,8 +402,24 @@ function Flow() {
       onlyRenderVisibleElements={!exporting}
       minZoom={0.1}
       forceColorMode={scheme}
+      onNodeClick={(_, n) => setFocus(n.id)}
     >
       <Panel position="top-left" className="toolbar">
+        <input
+          className="search"
+          placeholder="Find…"
+          title="Search names and code of the boxes on screen. Enter = next match, Esc = clear. Arrow keys move between boxes."
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            hit.current = 0;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && matches.length) goTo(matches[hit.current++ % matches.length]);
+            if (e.key === 'Escape') setQuery('');
+          }}
+        />
+        {q && <span>{matches.length}</span>}
         <label>
           <input type="checkbox" checked={showExternal} onChange={(e) => setShowExternal(e.target.checked)} /> External calls
         </label>
@@ -357,12 +435,16 @@ function Flow() {
         <button title="Export as PNG image" onClick={exportPng}>
           PNG
         </button>
-        <button title="Ask AI to explain the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'explain', flow: snapshot(true) })}>
-          Explain
-        </button>
-        <button title="Ask AI a question about the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'ask', flow: snapshot(true) })}>
-          Ask…
-        </button>
+        {ai && (
+          <>
+            <button title="Ask AI to explain the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'explain', flow: snapshot(true) })}>
+              Explain
+            </button>
+            <button title="Ask AI a question about the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'ask', flow: snapshot(true) })}>
+              Ask…
+            </button>
+          </>
+        )}
         <button
           title={theme === 'auto' ? 'Theme: follows your editor (click to change)' : `Theme: ${theme} (click to change)`}
           onClick={() => {
@@ -381,7 +463,9 @@ function Flow() {
           </label>
           {shownThreads.map((t, i) => (
             <div key={t.id}>
-              <span className="swatch" style={{ background: threadColor(i) }} />
+              <span className="swatch" style={{ background: threadColor(i) }}>
+                {i + 1}
+              </span>
               {i === 0 ? '⏸ ' : ''}
               {t.name}
             </div>

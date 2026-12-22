@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry } from './entrypoints';
-import { expand, known, localFile, methodAt, methodKinds, rootAt } from './graph';
-import { startRecording, stopRecording, traces } from './otlp';
-import { dotnetSetup, isRequest, traceFlow, traceLabel } from './recording';
+import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
+import { log } from './log';
+import { isRequest, startRecording, stopRecording, traces } from './otlp';
+import { dotnetSetup, goSetup, nodeSetup, traceFlow, traceLabel } from './recording';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
@@ -12,6 +13,7 @@ let panel: vscode.WebviewPanel | undefined;
 let initial: ToWebview | undefined; // what a freshly loaded webview should show
 let shownSession: vscode.DebugSession | undefined;
 const post = (msg: ToWebview) => panel?.webview.postMessage(msg);
+const config = () => vscode.workspace.getConfiguration('flowlens');
 
 const sourceBreakpoints = () =>
   vscode.debug.breakpoints.filter((b): b is vscode.SourceBreakpoint => b instanceof vscode.SourceBreakpoint);
@@ -27,6 +29,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (!msg) {
       const lang = vscode.window.activeTextEditor?.document.languageId ?? '';
       const name = { csharp: 'C#', go: 'Go', python: 'Python', java: 'Java', kotlin: 'Kotlin', rust: 'Rust' }[lang] ?? lang;
+      log.warn(`no method found (${lang} language server missing or cursor outside a method)`);
       vscode.window
         .showWarningMessage(`FlowLens: no method found here. Put the cursor inside a method. If it still fails, the ${name} extension may be missing.`, `Find ${name} extension`)
         .then((choice) => choice && vscode.commands.executeCommand('workbench.extensions.search', name));
@@ -59,24 +62,46 @@ export function activate(ctx: vscode.ExtensionContext) {
     status.show();
   };
   const copySetup = async () => {
-    await vscode.env.clipboard.writeText(dotnetSetup);
-    vscode.window.showInformationMessage('FlowLens: .NET OpenTelemetry setup copied — paste it into Program.cs.');
+    const pick = await vscode.window.showQuickPick(
+      [
+        { label: '.NET', setup: dotnetSetup, hint: 'paste it into Program.cs' },
+        { label: 'Go', setup: goSetup, hint: 'paste it into your main package' },
+        { label: 'Node.js', setup: nodeSetup, hint: 'run the commands in a terminal' },
+      ],
+      { placeHolder: 'Which language is your app written in?' },
+    );
+    if (!pick) return;
+    await vscode.env.clipboard.writeText(pick.setup);
+    vscode.window.showInformationMessage(`FlowLens: ${pick.label} OpenTelemetry setup copied — ${pick.hint}.`);
   };
 
+  checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
+
   ctx.subscriptions.push(
+    log,
     status,
     { dispose: stopRecording },
+    vscode.commands.registerCommand('flowlens.showLog', () => log.show()),
+    vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('flowlens.ai') && post({ type: 'config', ai: config().get('ai.enabled', true) })),
+    // Saved file → refresh its boxes (code and line numbers) in the open diagram.
+    vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      const stale = [...known.values()].map((k) => k.node).filter((n) => n.uri === doc.uri.toString());
+      if (!panel || !stale.length) return;
+      const moved = await relocate(stale);
+      log.info(`${vscode.workspace.asRelativePath(doc.uri)} saved: refreshed ${moved.length}/${stale.length} boxes`);
+      post({ type: 'graph:refresh', moved });
+    }),
     vscode.commands.registerCommand('flowlens.showFlow', async (uri?: vscode.Uri, pos?: vscode.Position) => {
       const editor = vscode.window.activeTextEditor;
       known.clear();
       if (uri && pos) openRoot(await rootAt(uri, pos));
       else openRoot(editor && (await rootAt(editor.document.uri, editor.selection.active)));
     }),
-    vscode.commands.registerCommand('flowlens.copyDotnetSetup', copySetup),
+    vscode.commands.registerCommand('flowlens.copySetup', copySetup),
     // "▶ Flow" above controller actions, handlers, hub methods and Go HTTP handlers.
     vscode.languages.registerCodeLensProvider(['csharp', 'go', 'typescript', 'javascript', 'python', 'java', 'kotlin'], {
       async provideCodeLenses(doc) {
-        if (!vscode.workspace.getConfiguration('flowlens').get('codeLens', true)) return [];
+        if (!config().get('codeLens', true)) return [];
         const symbols = (await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', doc.uri)) ?? [];
         const lenses: vscode.CodeLens[] = [];
         const walk = (syms: vscode.DocumentSymbol[], owner: string) => {
@@ -99,6 +124,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         { location: vscode.ProgressLocation.Window, title: 'FlowLens: finding entry points' },
         findEntryPoints,
       );
+      log.info(`found ${entries.length} entry points`);
       if (!entries.length) {
         vscode.window.showInformationMessage('FlowLens: no entry points found in this workspace.');
         return;
@@ -118,27 +144,33 @@ export function activate(ctx: vscode.ExtensionContext) {
       openRoot(root);
     }),
     vscode.commands.registerCommand('flowlens.startRecording', async () => {
-      const cfg = vscode.workspace.getConfiguration('flowlens');
-      const port = cfg.get('recording.port', 4318);
-      const host = cfg.get('recording.host', '127.0.0.1');
+      const port = config().get('recording.port', 4318);
+      const host = config().get('recording.host', '127.0.0.1');
       try {
-        await startRecording(port, host, updateStatus);
+        await startRecording(port, host, config().get('recording.hideSecrets', true), (spans, error) => {
+          if (error) log.error(`bad OTLP payload: ${error}`);
+          else log.trace(`received ${spans} spans`);
+          updateStatus();
+        });
       } catch (e) {
+        log.error(`can't listen on ${host}:${port}: ${e}`);
         vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
         return;
       }
+      log.info(`recording on ${host}:${port}`);
       // Auto-forwards the port when running over SSH, WSL or Dev Containers.
       const forwarded = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
       updateStatus();
       const choice = await vscode.window.showInformationMessage(
         `FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`,
-        'Copy .NET setup',
+        'Copy setup for my app',
       );
       if (choice) copySetup();
     }),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();
       status.hide();
+      log.info('recording stopped, recorded requests cleared');
     }),
     vscode.commands.registerCommand('flowlens.showRecording', async () => {
       const list = requests().reverse();
@@ -174,15 +206,29 @@ export function activate(ctx: vscode.ExtensionContext) {
 }
 
 async function handle(msg: ToExtension) {
+  try {
+    await route(msg);
+  } catch (e) {
+    log.error(`${msg.type} failed: ${e instanceof Error ? e.stack : e}`);
+    vscode.window.showErrorMessage(`FlowLens: ${msg.type} failed — see Output → FlowLens.`);
+  }
+}
+
+async function route(msg: ToExtension) {
   switch (msg.type) {
     case 'ready':
       if (initial) post(initial);
+      post({ type: 'config', ai: config().get('ai.enabled', true) });
       sendBreakpoints();
       showStack(vscode.debug.activeStackItem);
       break;
-    case 'node:expand':
-      post({ type: 'graph:add', ...(await expand(msg.id)) });
+    case 'node:expand': {
+      const t = Date.now();
+      const added = await expand(msg.id);
+      log.info(`expand ${known.get(msg.id)?.node.name ?? msg.id}: ${added.nodes.length} calls in ${Date.now() - t} ms`);
+      post({ type: 'graph:add', ...added });
       break;
+    }
     case 'node:open': {
       const k = known.get(msg.id);
       const at = msg.id.lastIndexOf('#');
@@ -249,9 +295,29 @@ async function showStack(item: vscode.DebugThread | vscode.DebugStackFrame | und
     }
     post({ type: 'graph:add', nodes, edges });
     post({ type: 'debug:stack', threads: stacks });
-  } catch {
+  } catch (e) {
+    log.warn(`couldn't read the debugger's call stack: ${e}`);
     post({ type: 'debug:clear' });
   }
+}
+
+/** Installs from GitHub Releases don't update themselves — offer newer releases. */
+async function checkForUpdate(ctx: vscode.ExtensionContext) {
+  if (!config().get('checkForUpdates', true)) return;
+  const res = await fetch('https://api.github.com/repos/David-innov8/FlowLens/releases/latest');
+  if (!res.ok) return;
+  const rel = (await res.json()) as { tag_name: string; assets: { name: string; browser_download_url: string }[] };
+  const latest = rel.tag_name.replace(/^v/, '');
+  const current: string = ctx.extension.packageJSON.version;
+  const vsix = rel.assets.find((a) => a.name.endsWith('.vsix'));
+  if (!vsix || latest.localeCompare(current, undefined, { numeric: true }) <= 0) return;
+  if ((await vscode.window.showInformationMessage(`FlowLens ${latest} is available (you have ${current}).`, 'Update')) !== 'Update') return;
+  const file = vscode.Uri.joinPath(ctx.globalStorageUri, vsix.name);
+  await vscode.workspace.fs.createDirectory(ctx.globalStorageUri);
+  await vscode.workspace.fs.writeFile(file, new Uint8Array(await (await fetch(vsix.browser_download_url)).arrayBuffer()));
+  await vscode.commands.executeCommand('workbench.extensions.installExtension', file);
+  log.info(`updated to ${latest}`);
+  if (await vscode.window.showInformationMessage(`FlowLens updated to ${latest}.`, 'Reload')) vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
 function html(webview: vscode.Webview, extensionUri: vscode.Uri) {

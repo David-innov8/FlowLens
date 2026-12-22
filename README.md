@@ -8,18 +8,23 @@ See your app as a clickable diagram of methods (boxes) and calls (arrows), with 
 - **Entry Points** — `FlowLens: Show Entry Points` lists HTTP endpoints (ASP.NET, Go, Express, Flask/FastAPI, Spring), gRPC services and SignalR hub methods.
 - **Recording** — `FlowLens: Start Recording Requests` receives OpenTelemetry traces on `http://localhost:4318` and draws what a real request did, with timings.
 - **Share** — save as `.flowlens.json`, copy as Mermaid, or export PNG.
-- **AI** — Explain / Ask about the flow on screen (uses the editor's language model, or copies the prompt).
+- **AI** — Explain / Ask about the flow on screen (uses the editor's language model, or copies the prompt). Turn off with `"flowlens.ai.enabled": false`.
+- **Big diagrams** — `Find…` box dims everything that doesn't match (Enter = next match). Keyboard: arrows move between boxes, Enter opens the code, `+` / `-` expand / collapse.
+- **Stays fresh** — saving a file updates its boxes; opening a saved flow finds moved methods by name.
 
 ## Install (prebuilt)
 
+Download `flowlens-vX.Y.Z.vsix` from [GitHub Releases](https://github.com/David-innov8/FlowLens/releases) (or use `releases/flowlens.vsix` from a clone), then:
+
 ```sh
-git clone https://github.com/David-innov8/FlowLens.git
-code --install-extension FlowLens/releases/flowlens.vsix    # or: cursor --install-extension ...
+code --install-extension flowlens-vX.Y.Z.vsix    # or: cursor --install-extension ...
 ```
 
-Or in the editor: Extensions view → `…` menu → **Install from VSIX…** → pick `releases/flowlens.vsix`. Then reload the window.
+Or in the editor: Extensions view → `…` menu → **Install from VSIX…**. Then reload the window. FlowLens offers new releases itself (`"flowlens.checkForUpdates"`).
 
-After changing the code, refresh the prebuilt file with `npm run build && npm run release`.
+## Developing
+
+`npm run typecheck`, `npm test`, `npm run build`. CI runs all three on every push and PR. To ship a version: bump `"version"` in `package.json`, push a tag `vX.Y.Z` — CI attaches the `.vsix` to a GitHub Release. Problems? `FlowLens: Show Log`.
 
 ## Requirements
 
@@ -29,6 +34,14 @@ Debugging in Cursor: Microsoft's C# debugger is licensed for VS Code only; use C
 
 ## Recording setup
 
-Send OTLP over HTTP to `http://localhost:4318`. For ASP.NET Core run `FlowLens: Copy .NET Recording Setup` and paste it into `Program.cs` (adds one span per MediatR handler and SQL spans). For other .NET/Python apps set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. Spans with `code.filepath` + `code.lineno` map exactly to methods. Health checks and background jobs are recorded but not listed.
+Send OTLP over HTTP to `http://localhost:4318`. Run `FlowLens: Copy Recording Setup` and pick your language:
+
+- **.NET** — paste into `Program.cs` (adds one span per MediatR handler and SQL spans).
+- **Go** — `setupFlowLens` + `otelhttp` wrappers; `flowSpan(ctx)` gives a box per function.
+- **Node.js** — no code changes: start the app with `--require @opentelemetry/auto-instrumentations-node/register`.
+
+Others (Python, Java…): set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. Spans with `code.filepath` + `code.lineno` map exactly to methods.
+
+Privacy: recordings stay in memory and are wiped on `Stop Recording`. SQL values, query-string values and attributes like `password`, `token`, `authorization`, `cookie` are hidden before storing (`"flowlens.recording.hideSecrets"`). Health checks and background jobs are kept separately (up to 50) so they never push out your last 100 real requests.
 
 New here? Open the walkthrough: Command Palette → `Welcome: Open Walkthrough` → *Get started with FlowLens*.

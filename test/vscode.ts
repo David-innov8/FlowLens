@@ -1,0 +1,20 @@
+// Stand-in for the `vscode` module so plain logic can run under `node --test` (see "test" in package.json).
+import { readFileSync } from 'node:fs';
+
+const uri = (path: string) => ({ path, fsPath: path, scheme: 'file', toString: () => `file://${path}` });
+export const Uri = { file: uri, parse: (s: string) => uri(s.replace(/^file:\/\//, '')) };
+export class Position {
+  constructor(
+    readonly line: number,
+    readonly character: number,
+  ) {}
+}
+export const SymbolKind = { Method: 5, Function: 11, Constructor: 8, Class: 4, Struct: 22, Field: 7, Property: 6, EnumMember: 21, Interface: 10 };
+export const workspace = {
+  findFiles: async (): Promise<unknown[]> => [],
+  fs: { readFile: async (u: { fsPath: string }) => readFileSync(u.fsPath) },
+  getConfiguration: () => ({ get: (_: string, fallback: unknown) => fallback }),
+};
+export const commands = { executeCommand: async () => undefined };
+const noop = () => {};
+export const window = { createOutputChannel: () => ({ info: noop, warn: noop, error: noop, trace: noop, show: noop, dispose: noop }) };

@@ -93,16 +93,6 @@ export async function traceFlow(spans: Span[]): Promise<SavedFlow> {
   };
 }
 
-/** A trace that started as an incoming HTTP request — not a health check, background job or outgoing call. */
-export function isRequest(spans: Span[]) {
-  const ids = new Set(spans.map((s) => s.spanId));
-  const root = spans.find((s) => !ids.has(s.parentId));
-  const a = root?.attrs ?? {};
-  const path = String(a['http.route'] ?? a['url.path'] ?? a['http.target'] ?? '');
-  const server = a['http.route'] !== undefined || (path !== '' && a['url.full'] === undefined);
-  return server && !/(^|\/)(health\w*|healthz|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
-}
-
 export const dotnetSetup = `// FlowLens recording setup for ASP.NET Core (Development only).
 // dotnet add package OpenTelemetry.Extensions.Hosting
 // dotnet add package OpenTelemetry.Instrumentation.AspNetCore
@@ -145,6 +135,59 @@ public sealed class FlowLensBehavior<TRequest, TResponse> : IPipelineBehavior<TR
         return await next();
     }
 }
+`;
+
+export const goSetup = `// FlowLens recording setup for Go (dev only).
+// go get go.opentelemetry.io/otel go.opentelemetry.io/otel/sdk go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp
+
+import (
+	"context"
+	"runtime"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// In main(): defer setupFlowLens(ctx)(ctx)
+func setupFlowLens(ctx context.Context) func(context.Context) error {
+	exp, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpoint("localhost:4318"), otlptracehttp.WithInsecure())
+	if err != nil {
+		panic(err)
+	}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp))
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{}) // links calls into other services
+	return tp.Shutdown
+}
+
+// Incoming requests:  http.ListenAndServe(":8080", otelhttp.NewHandler(mux, "server"))
+// Outgoing requests:  client := &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}
+
+// One box per function: first line of any function you want to see,
+//   ctx, span := flowSpan(ctx); defer span.End()
+func flowSpan(ctx context.Context) (context.Context, trace.Span) {
+	pc, file, line, _ := runtime.Caller(1)
+	ctx, span := otel.Tracer("flowlens").Start(ctx, runtime.FuncForPC(pc).Name())
+	span.SetAttributes(attribute.String("code.filepath", file), attribute.Int("code.lineno", line))
+	return ctx, span
+}
+`;
+
+export const nodeSetup = `# FlowLens recording setup for Node.js (Express, Fastify, Nest, Koa, pg, mysql, mongodb, http… — no code changes).
+npm install --save-dev @opentelemetry/auto-instrumentations-node
+
+# Start your app with:
+OTEL_SERVICE_NAME=my-api OTEL_NODE_RESOURCE_DETECTORS=env,host,os \\
+OTEL_TRACES_EXPORTER=otlp OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none \\
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \\
+node --require @opentelemetry/auto-instrumentations-node/register server.js
+
+# TypeScript / ESM: NODE_OPTIONS="--require @opentelemetry/auto-instrumentations-node/register" npm run dev
 `;
 
 export const traceLabel = (spans: Span[]) => {

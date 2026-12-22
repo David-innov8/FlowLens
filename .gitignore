@@ -7,3 +7,4 @@ obj
 .gradle
 .intellijPlatform
 editors/jetbrains/build
+dist-test

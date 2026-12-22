@@ -12,8 +12,43 @@ export type Span = {
 };
 
 export const traces = new Map<string, Span[]>();
-const MAX_TRACES = 100;
+const MAX_REQUESTS = 100;
+const MAX_OTHER = 50; // health checks, background jobs: kept separately so they can't push out real requests
 let server: http.Server | undefined;
+
+/** A trace that started as an incoming HTTP request — not a health check, background job or outgoing call. */
+export function isRequest(spans: Span[]) {
+  const ids = new Set(spans.map((s) => s.spanId));
+  const root = spans.find((s) => !ids.has(s.parentId));
+  const a = root?.attrs ?? {};
+  const path = String(a['http.route'] ?? a['url.path'] ?? a['http.target'] ?? '');
+  const server = a['http.route'] !== undefined || (path !== '' && a['url.full'] === undefined);
+  return server && !/(^|\/)(health\w*|healthz|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
+}
+
+const secretKey = /pass(word|wd)?|secret|token|authorization|cookie|api[-_.]?key|credential|session/i;
+
+/** Hides likely secrets/personal data: sensitive attributes, SQL literals, query-string values. */
+export function redact(s: Span): Span {
+  const attrs: Span['attrs'] = {};
+  for (const [k, v] of Object.entries(s.attrs)) {
+    if (secretKey.test(k)) attrs[k] = '[redacted]';
+    else if (typeof v !== 'string') attrs[k] = v;
+    else if (/^db\.(statement|query\.text)$/.test(k)) attrs[k] = v.replace(/'(?:[^']|'')*'/g, "'?'").replace(/\b\d{4,}\b/g, '?');
+    else if (/^(url\.(full|query)|http\.(url|target))$/.test(k)) attrs[k] = v.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?');
+    else attrs[k] = v;
+  }
+  return { ...s, attrs };
+}
+
+function evict() {
+  const all = [...traces.entries()];
+  const requests = all.filter(([, spans]) => isRequest(spans));
+  const other = all.filter(([, spans]) => !isRequest(spans));
+  // Oldest first (Map keeps insertion order); never evict the newest trace, its root span may still be on its way.
+  for (const [id] of requests.slice(0, Math.max(0, requests.length - MAX_REQUESTS))) traces.delete(id);
+  for (const [id] of other.slice(0, Math.max(0, other.length - MAX_OTHER)).filter(([id]) => id !== all.at(-1)?.[0])) traces.delete(id);
+}
 
 type Field = { no: number; n: number; bytes: Uint8Array };
 
@@ -68,7 +103,7 @@ function keyValue(b: Uint8Array): [string, string | number | boolean] {
   return [key, value];
 }
 
-function decodeProtobuf(body: Uint8Array): Span[] {
+export function decodeProtobuf(body: Uint8Array): Span[] {
   const spans: Span[] = [];
   for (const rs of fields(body)) {
     if (rs.no !== 1) continue;
@@ -110,7 +145,7 @@ type JsonRequest = { resourceSpans?: { resource?: { attributes?: JsonKV[] }; sco
 const jsonAttrs = (kvs: JsonKV[] = []) =>
   Object.fromEntries(kvs.map(({ key, value: v }) => [key, v.stringValue ?? v.boolValue ?? Number(v.intValue ?? v.doubleValue ?? 0)]));
 
-function decodeJson(text: string): Span[] {
+export function decodeJson(text: string): Span[] {
   return ((JSON.parse(text) as JsonRequest).resourceSpans ?? []).flatMap((rs) => {
     const resource = jsonAttrs(rs.resource?.attributes);
     return (rs.scopeSpans ?? []).flatMap((ss) =>
@@ -127,8 +162,8 @@ function decodeJson(text: string): Span[] {
   });
 }
 
-/** OTLP/HTTP receiver (protobuf or JSON) on localhost. Metrics/logs are accepted and ignored. */
-export function startRecording(port: number, host: string, onChange: () => void) {
+/** OTLP/HTTP receiver (protobuf or JSON). Metrics/logs are accepted and ignored. */
+export function startRecording(port: number, host: string, hideSecrets: boolean, onChange: (spans: number, error?: string) => void) {
   stopRecording();
   return new Promise<void>((resolve, reject) => {
     server = http.createServer((req, res) => {
@@ -140,17 +175,17 @@ export function startRecording(port: number, host: string, onChange: () => void)
           let body = Buffer.concat(chunks);
           if (req.headers['content-encoding'] === 'gzip') body = zlib.gunzipSync(body);
           if (req.url?.startsWith('/v1/traces')) {
-            for (const s of json ? decodeJson(body.toString()) : decodeProtobuf(body)) {
-              if (!traces.has(s.traceId)) {
-                traces.set(s.traceId, []);
-                if (traces.size > MAX_TRACES) traces.delete(traces.keys().next().value!);
-              }
-              traces.get(s.traceId)!.push(s);
+            const spans = json ? decodeJson(body.toString()) : decodeProtobuf(body);
+            for (const s of spans) {
+              if (!traces.has(s.traceId)) traces.set(s.traceId, []);
+              traces.get(s.traceId)!.push(hideSecrets ? redact(s) : s);
             }
-            onChange();
+            evict();
+            onChange(spans.length);
           }
           res.writeHead(200, { 'content-type': json ? 'application/json' : 'application/x-protobuf' }).end(json ? '{}' : undefined);
         } catch (e) {
+          onChange(0, String(e));
           res.writeHead(400).end(String(e));
         }
       });
@@ -160,7 +195,9 @@ export function startRecording(port: number, host: string, onChange: () => void)
   });
 }
 
+/** Stops the receiver and forgets everything recorded (it may contain personal data). */
 export function stopRecording() {
   server?.close();
   server = undefined;
+  traces.clear();
 }

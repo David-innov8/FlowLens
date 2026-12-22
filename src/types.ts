@@ -39,7 +39,9 @@ export type ToWebview =
   | { type: 'graph:add'; nodes: MethodNode[]; edges: CallEdge[] }
   | { type: 'breakpoints:update'; breakpoints: { uri: string; line: number }[] }
   | { type: 'debug:stack'; threads: ThreadStack[] } // first = focused thread
-  | { type: 'debug:clear' };
+  | { type: 'debug:clear' }
+  | { type: 'graph:refresh'; moved: { from: string; node: MethodNode }[] } // code changed on disk
+  | { type: 'config'; ai: boolean };
 
 export type ToExtension =
   | { type: 'ready' }

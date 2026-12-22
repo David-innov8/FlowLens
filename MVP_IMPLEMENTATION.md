@@ -158,9 +158,20 @@ Open tickets:
 - Publish to Open VSX + VS Code Marketplace (needs tokens).
 - Measure panel smoothness at ~200 boxes.
 
+## Post-MVP 4 — Data safety, health, big codebases
+
+- Trace buffer: last 100 requests + 50 other traces (health checks/jobs), kept apart. Stop Recording wipes everything.
+- Redaction on receive (default on): SQL literals and long numbers, query-string values, secret-looking attribute names.
+- `flowlens.ai.enabled` hides Explain/Ask and blocks sending code.
+- Saving a file re-finds its boxes by method name (new lines + code, ids renamed in the webview); saved flows do the same on open and list boxes that are gone.
+- Output channel `FlowLens` (`FlowLens: Show Log`): expands with timings, entry points, recording, errors.
+- `npm test`: OTLP protobuf/JSON decoding, request filter, redaction, receiver eviction, entry-point scan, Mermaid. GitHub Actions: typecheck + test + `.vsix` artifact; tag `v*` → GitHub Release; extension offers newer releases.
+- Recording setup for Go (`otelhttp` + `flowSpan` with `code.filepath`/`code.lineno`; not compile-checked, no Go toolchain here) and Node.js (zero-code auto-instrumentation; verified with Express → 4 spans, route mapped).
+- Webview: search box (dims non-matches, Enter cycles), keyboard navigation, Okabe–Ito thread colours with thread numbers.
+- Events: Rx `subject.OnNext(...)` → `.Subscribe(Handler)` in addition to `?.Invoke` → `+=`.
+
 ## Known MVP Limits
 
-- Node ids use line numbers → editing files while the diagram is open can make it stale. Reopen to refresh.
-- Only the paused thread / goroutine is shown.
+- Debug-stack highlights of a moved box return on the next pause.
 
 **Total: ~2 weeks.**

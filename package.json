@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -56,8 +56,12 @@
         "title": "FlowLens: Open Saved Flow"
       },
       {
-        "command": "flowlens.copyDotnetSetup",
-        "title": "FlowLens: Copy .NET Recording Setup"
+        "command": "flowlens.copySetup",
+        "title": "FlowLens: Copy Recording Setup (.NET, Go, Node.js)"
+      },
+      {
+        "command": "flowlens.showLog",
+        "title": "FlowLens: Show Log"
       }
     ],
     "walkthroughs": [
@@ -89,7 +93,7 @@
           {
             "id": "record",
             "title": "Record a real request",
-            "description": "Start the receiver, add OpenTelemetry to your app, send a request, then open it.\n[Copy .NET Setup](command:flowlens.copyDotnetSetup)\n[Start Recording](command:flowlens.startRecording)",
+            "description": "Start the receiver, add OpenTelemetry to your app, send a request, then open it.\n[Copy Setup](command:flowlens.copySetup)\n[Start Recording](command:flowlens.startRecording)",
             "media": { "markdown": "README.md" },
             "completionEvents": ["onCommand:flowlens.startRecording"]
           }
@@ -118,10 +122,25 @@
           "default": "127.0.0.1",
           "description": "Address for the OTLP receiver. Set to \"0.0.0.0\" so apps in other Docker containers can reach it."
         },
+        "flowlens.recording.hideSecrets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hide likely secrets in recordings: SQL values, query-string values, and attributes named like password, token, cookie or authorization."
+        },
+        "flowlens.ai.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Explain / Ask… Turn off if your code must never be sent to an AI model."
+        },
         "flowlens.codeLens": {
           "type": "boolean",
           "default": true,
           "description": "Show \"▶ Flow\" above controller actions, handlers and hub methods."
+        },
+        "flowlens.checkForUpdates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Offer new versions from GitHub Releases (only needed when installed from a .vsix file)."
         }
       }
     }
@@ -130,6 +149,7 @@
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
+    "test": "esbuild test/*.test.ts --bundle --platform=node --format=cjs --outdir=dist-test --alias:vscode=./test/vscode.ts --log-level=error && node --test dist-test/*.test.js",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --no-dependencies",
     "release": "mkdir -p releases && vsce package --no-dependencies -o releases/flowlens.vsix",
