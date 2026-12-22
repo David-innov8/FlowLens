@@ -29,7 +29,7 @@ async function spanMethod(s: Span, entries: () => Promise<EntryPoint[]>): Promis
   }
 
   const route = a['http.route'];
-  if (route) {
+  if (route && a['url.full'] === undefined) {
     const verb = String(a['http.request.method'] ?? a['http.method'] ?? '');
     const list = await entries();
     const entry =
@@ -43,7 +43,8 @@ export async function traceFlow(spans: Span[]): Promise<SavedFlow> {
   known.clear();
   let cached: Promise<EntryPoint[]> | undefined;
   const entries = () => (cached ??= findEntryPoints());
-  const spanIds = new Set(spans.map((s) => s.spanId));
+  const byId = new Map(spans.map((s) => [s.spanId, s]));
+  const services = new Set(spans.map((s) => s.attrs['service.name']).filter(Boolean));
   const sorted = [...spans].sort((a, b) => a.start - b.start);
 
   const nodeOf = new Map<string, string>(); // spanId → node id
@@ -53,28 +54,34 @@ export async function traceFlow(spans: Span[]): Promise<SavedFlow> {
 
   for (const s of sorted) {
     const sql = String(s.attrs['db.query.text'] ?? s.attrs['db.statement'] ?? '');
-    const node = (await spanMethod(s, entries)) ?? {
-      id: `span:${s.name}:${sql}`, // one box per distinct query, not one per database
-      name: s.name,
-      detail: String(s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? s.attrs['service.name'] ?? ''),
-      uri: '',
-      range: { start: 0, end: 0 },
-      code: sql,
-      external: false,
-      isInterface: false,
-      spanOnly: true,
-    };
+    const svc = services.size > 1 && s.attrs['service.name'] ? `[${s.attrs['service.name']}] ` : '';
+    const matched = await spanMethod(s, entries);
+    const node = matched
+      ? { ...matched, detail: `${svc}${matched.detail}`.trim() }
+      : {
+          id: `span:${s.attrs['service.name'] ?? ''}:${s.name}:${sql}`, // one box per distinct query/call
+          name: s.name,
+          detail: `${svc}${s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? (svc ? '' : s.attrs['service.name']) ?? ''}`.trim(),
+          uri: '',
+          range: { start: 0, end: 0 },
+          code: sql,
+          external: false,
+          isInterface: false,
+          spanOnly: true,
+        };
     const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0 };
     nodes.set(node.id, entry);
     nodeOf.set(s.spanId, node.id);
 
-    const parent = spanIds.has(s.parentId) ? nodeOf.get(s.parentId) : undefined;
+    const parentSpan = byId.get(s.parentId);
+    const parent = parentSpan ? nodeOf.get(s.parentId) : undefined;
     if (!parent) roots.push(node.id);
     // A span inside the same method as its parent (e.g. HTTP server span + controller action) is merged, not counted twice.
     if (parent === node.id) continue;
     entry.count++;
     entry.total += s.end - s.start;
-    if (parent) edges.set(`${parent}->${node.id}`, { from: parent, to: node.id, callSiteLines: [] });
+    const crossSvc = !!(parentSpan && s.attrs['service.name'] && parentSpan.attrs['service.name'] !== s.attrs['service.name']);
+    if (parent) edges.set(`${parent}->${node.id}`, { from: parent, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
   }
 
   return {
@@ -99,6 +106,7 @@ export function isRequest(spans: Span[]) {
 export const dotnetSetup = `// FlowLens recording setup for ASP.NET Core (Development only).
 // dotnet add package OpenTelemetry.Extensions.Hosting
 // dotnet add package OpenTelemetry.Instrumentation.AspNetCore
+// dotnet add package OpenTelemetry.Instrumentation.Http
 // dotnet add package OpenTelemetry.Exporter.OpenTelemetryProtocol
 // SQL boxes — EF Core: dotnet add package OpenTelemetry.Instrumentation.EntityFrameworkCore --prerelease
 //             Postgres: dotnet add package Npgsql.OpenTelemetry (then .AddNpgsql() instead)
@@ -113,6 +121,7 @@ if (builder.Environment.IsDevelopment())
         .WithTracing(t => t
             .AddSource("FlowLens")
             .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation() // links calls into other microservices that also export to :4318
             .AddEntityFrameworkCoreInstrumentation()
             .AddOtlpExporter(o =>
             {

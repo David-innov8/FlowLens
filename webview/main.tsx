@@ -78,7 +78,7 @@ function MethodBox({ data: d }: NodeProps<Box>) {
         </span>
         {d.colors.length > 1 && d.colors.map((c) => <span key={c} className="swatch" style={{ background: c }} />)}
         {d.timing && <span className="timing">{d.timing}</span>}
-        {!d.external && !d.spanOnly && (
+        {!d.external && !d.spanOnly && d.detail !== 'middleware' && d.detail !== 'filter' && (
           <button onClick={d.onToggle} title={d.expanded ? 'Collapse' : 'Show calls'}>
             {d.expanded ? '−' : '+'}
           </button>
@@ -121,6 +121,7 @@ function Flow() {
   const [allThreads, setAllThreads] = useState(true);
   const [bps, setBps] = useState(new Set<string>());
   const [showExternal, setShowExternal] = useState(false);
+  const [showPipeline, setShowPipeline] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('flowlens.theme') as Theme) || 'auto');
   const [, rerender] = useState(0);
@@ -193,11 +194,21 @@ function Flow() {
     }
   };
 
-  // Visible = reachable from root (or a debug frame) through expanded nodes.
+  // Visible = reachable from root (or a debug frame / middleware head) through expanded nodes.
   const layout = useMemo(() => {
+    const allowed = (id: string) =>
+      !!nodes[id] && (showExternal || !nodes[id].external) && (showPipeline || !nodes[id].pipeline);
     const isShown = (e: CallEdge) =>
-      (expanded.has(e.from) || pinned.has(e.to)) && !!nodes[e.to] && (showExternal || !nodes[e.to].external);
-    const visible = new Set([root, ...pinned].filter((id) => nodes[id]));
+      allowed(e.from) &&
+      allowed(e.to) &&
+      !(showPipeline && e.bypassPipeline) &&
+      (expanded.has(e.from) || pinned.has(e.to) || (nodes[e.from]?.pipeline && !e.callSiteLines.length));
+    const preRoots = showPipeline
+      ? Object.values(nodes)
+          .filter((n) => n.pipeline && !Object.values(edges).some((e) => e.to === n.id && allowed(e.from)))
+          .map((n) => n.id)
+      : [];
+    const visible = new Set([root, ...pinned, ...preRoots].filter(allowed));
     const queue = [...visible];
     while (queue.length) {
       const id = queue.pop()!;
@@ -222,7 +233,7 @@ function Flow() {
       pos[id] = { x: x - WIDTH / 2, y: y - heightOf(nodes[id]) / 2 };
     });
     return { pos, shownEdges };
-  }, [root, nodes, edges, expanded, pinned, showExternal]);
+  }, [root, nodes, edges, expanded, pinned, showExternal, showPipeline]);
 
   // One path per thread: its frames plus interface nodes sitting between two of its frames.
   const shownThreads = allThreads ? threads : threads.slice(0, 1);
@@ -268,10 +279,10 @@ function Flow() {
       source: e.from,
       target: e.to,
       animated: t >= 0,
-      label: e.viaMessage ? 'message' : undefined,
+      label: e.viaHttp ? 'http' : e.viaMessage ? 'message' : undefined,
       markerEnd: { type: MarkerType.ArrowClosed },
       style: {
-        strokeDasharray: e.viaMessage ? '2 4' : e.viaInterface ? '6 4' : undefined,
+        strokeDasharray: e.viaHttp || e.viaMessage ? '2 4' : e.viaInterface ? '6 4' : undefined,
         stroke: t >= 0 ? threadColor(t) : undefined,
         strokeWidth: t >= 0 ? 2.5 : 1.5,
       },
@@ -333,6 +344,9 @@ function Flow() {
       <Panel position="top-left" className="toolbar">
         <label>
           <input type="checkbox" checked={showExternal} onChange={(e) => setShowExternal(e.target.checked)} /> External calls
+        </label>
+        <label title="Show middleware, filters and MediatR pipeline behaviors">
+          <input type="checkbox" checked={showPipeline} onChange={(e) => setShowPipeline(e.target.checked)} /> Pipeline
         </label>
         <button title="Save as .flowlens.json (commit it to share)" onClick={() => vscode.postMessage({ type: 'flow:save', flow: snapshot(false) })}>
           Save

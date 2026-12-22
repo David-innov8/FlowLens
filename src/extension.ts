@@ -82,8 +82,8 @@ export function activate(ctx: vscode.ExtensionContext) {
         const walk = (syms: vscode.DocumentSymbol[], owner: string) => {
           for (const s of syms) {
             const entry =
-              /(Controller|Handler|Hub|Consumer|Endpoints?)$/.test(owner) ||
-              /^Handle\w*$/.test(s.name.replace(/\(.*/, '')) ||
+              /(Controller|Handler|Hub|Consumer|Worker|Job|BackgroundService|Subscriber|Processor|Endpoints?)$/.test(owner) ||
+              /^(Handle|Consume|ExecuteAsync)\w*$/.test(s.name.replace(/\(.*/, '')) ||
               /http\.ResponseWriter|\*gin\.Context|echo\.Context|\*fiber\.Ctx/.test(doc.lineAt(s.selectionRange.start.line).text);
             if (methodKinds.includes(s.kind) && entry)
               lenses.push(new vscode.CodeLens(s.selectionRange, { title: '▶ Flow', command: 'flowlens.showFlow', arguments: [doc.uri, s.selectionRange.start] }));
@@ -100,7 +100,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         findEntryPoints,
       );
       if (!entries.length) {
-        vscode.window.showInformationMessage('FlowLens: no HTTP or gRPC entry points found in this workspace.');
+        vscode.window.showInformationMessage('FlowLens: no entry points found in this workspace.');
         return;
       }
       const pick = await vscode.window.showQuickPick(
@@ -118,16 +118,20 @@ export function activate(ctx: vscode.ExtensionContext) {
       openRoot(root);
     }),
     vscode.commands.registerCommand('flowlens.startRecording', async () => {
-      const port = vscode.workspace.getConfiguration('flowlens').get('recording.port', 4318);
+      const cfg = vscode.workspace.getConfiguration('flowlens');
+      const port = cfg.get('recording.port', 4318);
+      const host = cfg.get('recording.host', '127.0.0.1');
       try {
-        await startRecording(port, updateStatus);
+        await startRecording(port, host, updateStatus);
       } catch (e) {
-        vscode.window.showErrorMessage(`FlowLens: can't listen on port ${port} (${e}). Change the "flowlens.recording.port" setting.`);
+        vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
         return;
       }
+      // Auto-forwards the port when running over SSH, WSL or Dev Containers.
+      const forwarded = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
       updateStatus();
       const choice = await vscode.window.showInformationMessage(
-        `FlowLens is recording. Send your app's OpenTelemetry traces to http://localhost:${port} (OTLP over HTTP, protobuf or JSON).`,
+        `FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`,
         'Copy .NET setup',
       );
       if (choice) copySetup();

@@ -16,19 +16,28 @@ const annotations = [
   /\[(Route)\(\s*"([^"]*)"/, // ASP.NET
   /@(Get|Post|Put|Delete|Patch|Request)Mapping(?:\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)")?/, // Spring
   /@\w+\.(get|post|put|delete|patch|route|api_route)\(\s*['"]([^'"]*)['"]/, // Flask, FastAPI
+  /\[(CapSubscribe|Topic|ServiceBusTrigger|QueueTrigger|RabbitMQTrigger)\(\s*"([^"]*)"/, // .NET queues
+  /@(RabbitListener|KafkaListener)\([^)]*(?:queues|topics)\s*=\s*"([^"]*)"/, // Spring queues
+  /\[(TimerTrigger)\(\s*"([^"]*)"/, // Azure Functions timer
+  /@(?:[\w.]*\.)?(Scheduled|task|shared_task)\b(?:\([^)]*\))?/, // Spring @Scheduled, Celery @task
 ];
-// Route registration call: [verb, route], handler expression follows the match.
+// Route or consumer registration call: [verb, route], handler expression follows the match.
 const routeCalls = [
   /\.Map(Get|Post|Put|Delete|Patch)\(\s*"([^"]*)"\s*,\s*/, // ASP.NET minimal APIs
   /\.(HandleFunc|Handle|Get|Post|Put|Delete|Patch|GET|POST|PUT|DELETE|PATCH|get|post|put|delete|patch|all)\(\s*['"`]((?:[A-Z]+ )?\/[^'"`]*)['"`]\s*,\s*/, // Go, Express
+  /\.(BasicConsume|QueueSubscribe)\(\s*['"`]([^'"`]+)['"`]\s*,\s*/, // RabbitMQ, NATS
 ];
 const classDecl = /\b(?:class|object|struct)\s+(\w+)/;
 const mapHub = /\.MapHub<(\w+)>\(\s*"([^"]*)"/;
+const hangfire = /RecurringJob\.AddOrUpdate(?:<\w+>)?\(\s*"([^"]+)"\s*,\s*(?:(\w+)\s*=>\s*)?/;
 const hubMethod = /^\s*public\s+(?!class\b|static\b|override\b)[\w<>[\],?\s]+?\s(\w+)\s*\(/;
 const handlerName = /^[\w.]+(?=\s*[,)])/;
 const methodName = /(\w+)\s*(?:<[^>()]*>)?\s*\(/;
 
-const label = (verb: string, route: string) => `${/^(get|post|put|delete|patch)$/i.test(verb) ? verb.toUpperCase() + ' ' : ''}${route}`;
+const isQueue = /^(CapSubscribe|Topic|ServiceBusTrigger|QueueTrigger|RabbitMQTrigger|RabbitListener|KafkaListener|BasicConsume|QueueSubscribe)$/;
+const isJob = /^(TimerTrigger|Scheduled|task|shared_task)$/;
+const label = (verb: string, route: string) =>
+  isQueue.test(verb) ? `QUEUE ${route}` : isJob.test(verb) ? `JOB ${route}` : `${/^(get|post|put|delete|patch)$/i.test(verb) ? verb.toUpperCase() + ' ' : ''}${route}`;
 const joinRoute = (...parts: (string | undefined)[]) => {
   const route = parts.filter(Boolean).join('/').replace(/\/+/g, '/');
   return /^([A-Z]+ )?\//.test(route) ? route : '/' + route;
@@ -48,12 +57,16 @@ export async function findEntryPoints(): Promise<EntryPoint[]> {
     let prefix = '';
     let cls = '';
     let isHub = false;
+    let isWorker = false;
+    let consumer = '';
 
     lines.forEach((text, i) => {
       const c = text.match(classDecl);
       if (c) {
         cls = c[1];
-        isHub = /:\s*Hub\b/.test(text);
+        isHub = /:\s*Hub(?:\b|<)/.test(text);
+        isWorker = /:\s*[^{]*\b(?:BackgroundService|IHostedService|IJob)\b/.test(text);
+        consumer = text.match(/:\s*[^{]*\bI(?:Consumer|HandleMessages)<\s*(\w+)\s*>/)?.[1] ?? '';
         prefix = pendingPrefix.replace('[controller]', cls.replace(/Controller$/, ''));
         pendingPrefix = '';
       }
@@ -65,6 +78,29 @@ export async function findEntryPoints(): Promise<EntryPoint[]> {
         entries.push({ label: 'HUB', description: `${cls}.${hm[1]}`, uri, pos: new vscode.Position(i, text.search(new RegExp(`\\b${hm[1]}\\s*\\(`))), kind: 'method' });
         return;
       }
+      const wm = isWorker && text.match(/\b(ExecuteAsync|StartAsync|Execute)\s*\(/);
+      if (wm) {
+        entries.push({ label: `JOB ${cls}.${wm[1]}`, description: `${cls}.${wm[1]}`, uri, pos: new vscode.Position(i, wm.index!), kind: 'method' });
+        return;
+      }
+      const cm = consumer && text.match(/\b(Consume|Handle)\s*\(/);
+      if (cm) {
+        entries.push({ label: `QUEUE ${consumer}`, description: `${cls}.${cm[1]}`, uri, pos: new vscode.Position(i, cm.index!), kind: 'method' });
+        return;
+      }
+      const hf = text.match(hangfire);
+      if (hf) {
+        const after = hf.index! + hf[0].length;
+        const call = text.slice(after).match(/^(?!async\b)([\w.]+)\s*\(/);
+        entries.push({
+          label: `CRON ${hf[1]}`,
+          description: call?.[1] ?? '(inline job)',
+          uri,
+          pos: new vscode.Position(i, after + (call ? call[1].lastIndexOf('.') + 1 : 0)),
+          kind: call ? 'handlerRef' : 'inline',
+        });
+        return;
+      }
 
       for (const re of routeCalls) {
         const m = text.match(re);
@@ -72,7 +108,7 @@ export async function findEntryPoints(): Promise<EntryPoint[]> {
         const start = m.index! + m[0].length;
         const handler = text.slice(start).match(handlerName)?.[0];
         entries.push({
-          label: label(m[1], joinRoute(m[2])),
+          label: label(m[1], isQueue.test(m[1]) ? m[2] : joinRoute(m[2])),
           description: handler ?? '(inline handler)',
           uri,
           pos: new vscode.Position(i, start + (handler ? handler.lastIndexOf('.') + 1 : 0)),
@@ -92,9 +128,11 @@ export async function findEntryPoints(): Promise<EntryPoint[]> {
       }
       const name = lines[j].match(methodName);
       if (!name || entries.some((e) => e.uri === uri && e.pos.line === j)) return;
+      const desc = cls ? `${cls}.${name[1]}` : name[1];
+      const target = annotation && (isQueue.test(annotation[1]) ? annotation[2] : isJob.test(annotation[1]) ? annotation[2] || desc : joinRoute(prefix, annotation[2]));
       entries.push({
-        label: annotation ? label(annotation[1], joinRoute(prefix, annotation[2])) : `gRPC ${cls}.${name[1]}`,
-        description: cls ? `${cls}.${name[1]}` : name[1],
+        label: annotation ? label(annotation[1], target!) : `gRPC ${desc}`,
+        description: desc,
         uri,
         pos: new vscode.Position(j, name.index!),
         kind: 'method',

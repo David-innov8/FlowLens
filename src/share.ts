@@ -25,7 +25,8 @@ export async function saveFlow(flow: SavedFlow) {
     filters: { FlowLens: ['json'] },
   });
   if (!target) return;
-  const portable = mapUris(flow, (u) => vscode.workspace.asRelativePath(vscode.Uri.parse(u), false));
+  const multi = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+  const portable = mapUris(flow, (u) => vscode.workspace.asRelativePath(vscode.Uri.parse(u), multi));
   await vscode.workspace.fs.writeFile(target, Buffer.from(JSON.stringify(portable, null, 2)));
   vscode.window.showInformationMessage(`FlowLens: saved ${vscode.workspace.asRelativePath(target)}`);
 }
@@ -34,14 +35,20 @@ export async function loadFlow() {
   const [file] = (await vscode.window.showOpenDialog({ defaultUri: workspaceRoot(), filters: { FlowLens: ['json'] } })) ?? [];
   if (!file) return;
   const flow = JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(file)).toString()) as SavedFlow;
+  const folders = vscode.workspace.workspaceFolders ?? [];
   const base = workspaceRoot() ?? vscode.Uri.joinPath(file, '..');
-  return mapUris(flow, (p) => (path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(base, p)).toString());
+  return mapUris(flow, (p) => {
+    if (path.isAbsolute(p)) return vscode.Uri.file(p).toString();
+    const hit = folders.find((f) => p.startsWith(`${f.name}/`));
+    return (hit ? vscode.Uri.joinPath(hit.uri, p.slice(hit.name.length + 1)) : vscode.Uri.joinPath(base, p)).toString();
+  });
 }
 
 export function mermaid(flow: SavedFlow) {
   const key = new Map(flow.nodes.map((n, i) => [n.id, `n${i}`]));
   const text = (n: MethodNode) => `${n.isInterface ? '◇ ' : ''}${n.name}${n.timing ? ` (${n.timing})` : ''}`.replace(/"/g, '#quot;');
-  const arrow = (e: SavedFlow['edges'][number]) => (e.viaMessage ? '-. message .->' : e.viaInterface ? '-.->' : '-->');
+  const arrow = (e: SavedFlow['edges'][number]) =>
+    e.viaHttp ? '-. http .->' : e.viaMessage ? '-. message .->' : e.viaInterface ? '-.->' : '-->';
   return [
     'flowchart TD',
     ...flow.nodes.map((n) => `  ${key.get(n.id)}["${text(n)}"]`),

@@ -26,6 +26,9 @@
     "Visualization"
   ],
   "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
   "contributes": {
     "commands": [
       {
@@ -109,6 +112,11 @@
           "type": "number",
           "default": 4318,
           "description": "Port for the local OTLP/HTTP receiver used by \"Start Recording\". 4318 is the OpenTelemetry default."
+        },
+        "flowlens.recording.host": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "Address for the OTLP receiver. Set to \"0.0.0.0\" so apps in other Docker containers can reach it."
         },
         "flowlens.codeLens": {
           "type": "boolean",

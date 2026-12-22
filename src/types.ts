@@ -7,6 +7,7 @@ export type MethodNode = {
   code: string;
   external: boolean;
   isInterface: boolean;
+  pipeline?: boolean; // middleware, filter or MediatR pipeline behavior
   spanOnly?: boolean; // recorded span with no matching code (DB query, outgoing HTTP, ...)
   timing?: string; // recorded runs: "×2 · 14.2 ms"
 };
@@ -17,6 +18,8 @@ export type CallEdge = {
   callSiteLines: number[];
   viaInterface?: boolean;
   viaMessage?: boolean;
+  viaHttp?: boolean;
+  bypassPipeline?: boolean; // direct edge hidden when the Pipeline toggle is on
 };
 
 export type Frame = { id: string; line: number };

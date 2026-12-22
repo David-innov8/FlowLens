@@ -128,7 +128,7 @@ function decodeJson(text: string): Span[] {
 }
 
 /** OTLP/HTTP receiver (protobuf or JSON) on localhost. Metrics/logs are accepted and ignored. */
-export function startRecording(port: number, onChange: () => void) {
+export function startRecording(port: number, host: string, onChange: () => void) {
   stopRecording();
   return new Promise<void>((resolve, reject) => {
     server = http.createServer((req, res) => {
@@ -156,7 +156,7 @@ export function startRecording(port: number, onChange: () => void) {
       });
     });
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', resolve);
+    server.listen(port, host, resolve);
   });
 }
 
