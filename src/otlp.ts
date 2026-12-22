@@ -26,19 +26,21 @@ export function isRequest(spans: Span[]) {
   return server && !/(^|\/)(health\w*|healthz|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
 }
 
-const secretKey = /pass(word|wd)?|secret|token|authorization|cookie|api[-_.]?key|credential|session/i;
+const secretKey = /pass(word|wd)?|secret|token|authorization|cookie|api[-_.]?key|credential|session|email|phone|^(enduser|user)\./i;
+// Emails and long numbers (phone, card, account) inside URL paths and span names.
+const personal = (v: string) => v.replace(/[^\s/?&=@]+@[^\s/?&=]+\.\w+/g, '{email}').replace(/\b\d{6,}\b/g, '{n}');
 
-/** Hides likely secrets/personal data: sensitive attributes, SQL literals, query-string values. */
+/** Hides likely secrets/personal data: sensitive attributes, SQL literals, query-string values, emails/long numbers in paths. */
 export function redact(s: Span): Span {
   const attrs: Span['attrs'] = {};
   for (const [k, v] of Object.entries(s.attrs)) {
     if (secretKey.test(k)) attrs[k] = '[redacted]';
     else if (typeof v !== 'string') attrs[k] = v;
     else if (/^db\.(statement|query\.text)$/.test(k)) attrs[k] = v.replace(/'(?:[^']|'')*'/g, "'?'").replace(/\b\d{4,}\b/g, '?');
-    else if (/^(url\.(full|query)|http\.(url|target))$/.test(k)) attrs[k] = v.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?');
+    else if (/^(url\.(full|query|path)|http\.(url|target))$/.test(k)) attrs[k] = personal(v.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?'));
     else attrs[k] = v;
   }
-  return { ...s, attrs };
+  return { ...s, name: personal(s.name), attrs };
 }
 
 function evict() {
@@ -194,6 +196,8 @@ export function startRecording(port: number, host: string, hideSecrets: boolean,
     server.listen(port, host, resolve);
   });
 }
+
+export const isRecording = () => !!server;
 
 /** Stops the receiver and forgets everything recorded (it may contain personal data). */
 export function stopRecording() {

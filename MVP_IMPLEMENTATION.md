@@ -170,6 +170,15 @@ Open tickets:
 - Webview: search box (dims non-matches, Enter cycles), keyboard navigation, Okabe–Ito thread colours with thread numbers.
 - Events: Rx `subject.OnNext(...)` → `.Subscribe(Handler)` in addition to `?.Invoke` → `+=`.
 
+## Post-MVP 5 — Test requests and slow spots
+
+- `traceFlow(runs, baseline)`: averages runs; own time per box (minus child spans) → `heat`; ⚠ for the same span ≥3× in one run (N+1) and outgoing HTTP siblings that never overlap.
+- `FlowLens: Send Test Request`: pick endpoint → base URL (launchSettings.json guess, localhost only) → route values → example JSON body from the C# record/class → 1/10/50×. Each call carries its own `traceparent`, so its recording is found exactly (verified on dotnet-bank: 3 of 3). 401/403 → asks once for a token (SecretStorage).
+- `Replay Last Test Request`: same call, `(+/− ms)` vs the previous run per box name.
+- Show Recorded Request: "average of N runs" per endpoint.
+- `.NET in-memory test` snippet: `WebApplicationFactory` + `IPolicyEvaluator` that allows everyone. Verified: 10× 200 on an `[Authorize(Roles = "Admin")]` endpoint (500 without it), recordings arrive. Package must match the .NET version (`--version "10.*"`).
+- Redaction now also covers emails/long numbers in `url.path` and span names, and `user.*`/`email`/`phone` attributes.
+
 ## Known MVP Limits
 
 - Debug-stack highlights of a moved box return on the next pause.

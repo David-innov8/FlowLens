@@ -10,6 +10,8 @@ export type MethodNode = {
   pipeline?: boolean; // middleware, filter or MediatR pipeline behavior
   spanOnly?: boolean; // recorded span with no matching code (DB query, outgoing HTTP, ...)
   timing?: string; // recorded runs: "×2 · 14.2 ms"
+  heat?: number; // 0–1: share of the slowest box's own time (recorded runs)
+  warnings?: string[]; // e.g. "same SQL ran 12× in one request"
 };
 
 export type CallEdge = {

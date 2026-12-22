@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -58,6 +58,18 @@
       {
         "command": "flowlens.copySetup",
         "title": "FlowLens: Copy Recording Setup (.NET, Go, Node.js)"
+      },
+      {
+        "command": "flowlens.sendRequest",
+        "title": "FlowLens: Send Test Request (find slow spots)"
+      },
+      {
+        "command": "flowlens.replayRequest",
+        "title": "FlowLens: Replay Last Test Request (compare timings)"
+      },
+      {
+        "command": "flowlens.forgetToken",
+        "title": "FlowLens: Forget Saved Token"
       },
       {
         "command": "flowlens.showLog",

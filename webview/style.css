@@ -85,6 +85,7 @@ body,
   gap: 6px;
   padding: 0 8px;
   border-bottom: 1px solid var(--vscode-panel-border, #555);
+  border-radius: 5px 5px 0 0;
   font-weight: 600;
   cursor: default;
 }
@@ -202,6 +203,16 @@ body,
   color: #000;
   font: bold 10px/14px sans-serif;
   text-align: center;
+}
+
+.warn {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: #f0e442;
+  color: #000;
+  cursor: help;
+  white-space: nowrap;
 }
 
 .box.focused {

@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
 import { log } from './log';
-import { isRequest, startRecording, stopRecording, traces } from './otlp';
-import { dotnetSetup, goSetup, nodeSetup, traceFlow, traceLabel } from './recording';
+import { isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
+import { dotnetSetup, goSetup, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
+import { forgetToken, replay, sendTestRequest } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
@@ -67,12 +68,18 @@ export function activate(ctx: vscode.ExtensionContext) {
         { label: '.NET', setup: dotnetSetup, hint: 'paste it into Program.cs' },
         { label: 'Go', setup: goSetup, hint: 'paste it into your main package' },
         { label: 'Node.js', setup: nodeSetup, hint: 'run the commands in a terminal' },
+        { label: '.NET in-memory test', description: 'no server, no real login', setup: inMemoryTest(), hint: 'see the comments at the top' },
       ],
       { placeHolder: 'Which language is your app written in?' },
     );
     if (!pick) return;
     await vscode.env.clipboard.writeText(pick.setup);
     vscode.window.showInformationMessage(`FlowLens: ${pick.label} OpenTelemetry setup copied — ${pick.hint}.`);
+  };
+
+  const record = async () => {
+    if (!isRecording()) await vscode.commands.executeCommand('flowlens.startRecording');
+    return isRecording();
   };
 
   checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
@@ -161,12 +168,15 @@ export function activate(ctx: vscode.ExtensionContext) {
       // Auto-forwards the port when running over SSH, WSL or Dev Containers.
       const forwarded = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
       updateStatus();
-      const choice = await vscode.window.showInformationMessage(
-        `FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`,
-        'Copy setup for my app',
-      );
-      if (choice) copySetup();
+      vscode.window
+        .showInformationMessage(`FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`, 'Copy setup for my app')
+        .then((choice) => choice && copySetup());
     }),
+    vscode.commands.registerCommand('flowlens.sendRequest', async () =>
+      sendTestRequest(ctx, await findEntryPoints(), record, (flow) => open({ type: 'graph:load', flow })),
+    ),
+    vscode.commands.registerCommand('flowlens.replayRequest', () => replay(ctx, record, (flow) => open({ type: 'graph:load', flow }))),
+    vscode.commands.registerCommand('flowlens.forgetToken', () => forgetToken(ctx)),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();
       status.hide();
@@ -175,8 +185,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand('flowlens.showRecording', async () => {
       const list = requests().reverse();
       const hidden = traces.size - list.length;
+      const groups = new Map<string, typeof list>();
+      for (const spans of list) groups.set(traceLabel(spans).label, [...(groups.get(traceLabel(spans).label) ?? []), spans]);
       const pick = await vscode.window.showQuickPick(
-        list.map((spans) => ({ ...traceLabel(spans), spans })),
+        [
+          ...[...groups].filter(([, runs]) => runs.length > 1).map(([label, runs]) => ({ label: `$(graph) ${label}`, description: `average of ${runs.length} runs`, runs })),
+          ...list.map((spans) => ({ ...traceLabel(spans), runs: [spans] })),
+        ],
         {
           placeHolder:
             (list.length ? 'Pick a recorded request' : 'No requests yet — run "FlowLens: Start Recording" and send one') +
@@ -186,7 +201,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (!pick) return;
       const flow = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Window, title: 'FlowLens: mapping spans to code' },
-        () => traceFlow(pick.spans),
+        () => traceFlow(pick.runs),
       );
       open({ type: 'graph:load', flow });
     }),

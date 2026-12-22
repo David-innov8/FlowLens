@@ -67,7 +67,9 @@ function MethodBox({ data: d }: NodeProps<Box>) {
       <Handle type="target" position={Position.Top} />
       <div
         className="header"
-        title={d.spanOnly ? 'Recorded span (no matching code)' : 'Double-click to open in editor'}
+        // Heat: vermillion (colour-blind safe) tint, stronger = more of the request's own time spent here.
+        style={d.heat && d.heat > 0.05 ? { background: `rgba(213, 94, 0, ${(d.heat * 0.55).toFixed(2)})` } : undefined}
+        title={`${d.spanOnly ? 'Recorded span (no matching code)' : 'Double-click to open in editor'}${d.heat ? `\nOwn time: ${Math.round(d.heat * 100)}% of the slowest box` : ''}`}
         onDoubleClick={() => !d.spanOnly && vscode.postMessage({ type: 'node:open', id: d.id })}
       >
         <span className="name">
@@ -81,6 +83,11 @@ function MethodBox({ data: d }: NodeProps<Box>) {
               {t + 1}
             </span>
           ))}
+        {d.warnings && (
+          <span className="warn" title={d.warnings.join('\n')}>
+            ⚠ {d.warnings.length}
+          </span>
+        )}
         {d.timing && <span className="timing">{d.timing}</span>}
         {canExpand(d) && (
           <button onClick={d.onToggle} title={d.expanded ? 'Collapse' : 'Show calls'}>

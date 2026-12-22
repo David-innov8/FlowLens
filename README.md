@@ -7,6 +7,7 @@ See your app as a clickable diagram of methods (boxes) and calls (arrows), with 
 - **Debugging** — the paused call path lights up, one colour per thread/goroutine.
 - **Entry Points** — `FlowLens: Show Entry Points` lists HTTP endpoints (ASP.NET, Go, Express, Flask/FastAPI, Spring), gRPC services and SignalR hub methods.
 - **Recording** — `FlowLens: Start Recording Requests` receives OpenTelemetry traces on `http://localhost:4318` and draws what a real request did, with timings.
+- **Find slow spots** — `FlowLens: Send Test Request` calls an endpoint of your locally running app (1, 10 or 50×) and opens the recorded flow: red boxes = where the time goes, ⚠ = repeated SQL/HTTP (N+1) or HTTP calls that could run in parallel. Change code, then `Replay Last Test Request` shows `(+/− ms)` per box. Recorded traffic with several runs of one endpoint can be opened as an average too.
 - **Share** — save as `.flowlens.json`, copy as Mermaid, or export PNG.
 - **AI** — Explain / Ask about the flow on screen (uses the editor's language model, or copies the prompt). Turn off with `"flowlens.ai.enabled": false`.
 - **Big diagrams** — `Find…` box dims everything that doesn't match (Enter = next match). Keyboard: arrows move between boxes, Enter opens the code, `+` / `-` expand / collapse.
@@ -40,8 +41,12 @@ Send OTLP over HTTP to `http://localhost:4318`. Run `FlowLens: Copy Recording Se
 - **Go** — `setupFlowLens` + `otelhttp` wrappers; `flowSpan(ctx)` gives a box per function.
 - **Node.js** — no code changes: start the app with `--require @opentelemetry/auto-instrumentations-node/register`.
 
+- **.NET in-memory test** — runs the whole API inside a test (no server, no real login: every request is an Admin "test-user"). For endpoints behind login without a dev token.
+
+Test requests and login: requests go to localhost only. On 401/403 FlowLens asks once for a dev token, sends it as `Authorization: Bearer …` and keeps it in the editor's secret storage (`FlowLens: Forget Saved Token`). FlowLens never switches off login in your app.
+
 Others (Python, Java…): set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. Spans with `code.filepath` + `code.lineno` map exactly to methods.
 
-Privacy: recordings stay in memory and are wiped on `Stop Recording`. SQL values, query-string values and attributes like `password`, `token`, `authorization`, `cookie` are hidden before storing (`"flowlens.recording.hideSecrets"`). Health checks and background jobs are kept separately (up to 50) so they never push out your last 100 real requests.
+Privacy: recordings stay in memory and are wiped on `Stop Recording`. SQL values, query-string values, emails and long numbers in URLs, and attributes like `password`, `token`, `authorization`, `cookie` are hidden before storing (`"flowlens.recording.hideSecrets"`). Health checks and background jobs are kept separately (up to 50) so they never push out your last 100 real requests.
 
 New here? Open the walkthrough: Command Palette → `Welcome: Open Walkthrough` → *Get started with FlowLens*.

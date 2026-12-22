@@ -93,6 +93,14 @@ test('redact hides secrets but keeps the shape', () => {
   assert.equal(attrs['code.lineno'], 12);
 });
 
+test('redact hides emails and long numbers in paths and span names', () => {
+  const s = redact(span({ 'url.path': '/users/john.doe@mail.com/cards/4111111111111111', 'user.email': 'x@y.z', 'http.route': 'users/{email}' }, { name: 'GET /users/john.doe@mail.com' }));
+  assert.equal(s.name, 'GET /users/{email}');
+  assert.equal(s.attrs['url.path'], '/users/{email}/cards/{n}');
+  assert.equal(s.attrs['user.email'], '[redacted]');
+  assert.equal(s.attrs['http.route'], 'users/{email}');
+});
+
 test('receiver: health checks cannot push out real requests', async () => {
   const port = 43000 + Math.floor(Math.random() * 1000);
   await startRecording(port, '127.0.0.1', true, () => {});

@@ -38,60 +38,95 @@ async function spanMethod(s: Span, entries: () => Promise<EntryPoint[]>): Promis
   }
 }
 
-/** Turns one recorded trace into a diagram: span → method node, parent span → child span = edge. */
-export async function traceFlow(spans: Span[]): Promise<SavedFlow> {
+const outgoingHttp = (s: Span) => s.attrs['url.full'] !== undefined || (s.attrs['http.url'] !== undefined && s.attrs['http.route'] === undefined);
+
+/**
+ * Turns recorded runs of a request into a diagram: span → method box, parent span → child span = arrow.
+ * Several runs are averaged. `baseline` (box name → ms from an earlier run) adds "+3.1 ms" style differences.
+ */
+export async function traceFlow(runs: Span[][], baseline?: Map<string, number>): Promise<SavedFlow> {
   known.clear();
   let cached: Promise<EntryPoint[]> | undefined;
   const entries = () => (cached ??= findEntryPoints());
-  const byId = new Map(spans.map((s) => [s.spanId, s]));
-  const services = new Set(spans.map((s) => s.attrs['service.name']).filter(Boolean));
-  const sorted = [...spans].sort((a, b) => a.start - b.start);
-
-  const nodeOf = new Map<string, string>(); // spanId → node id
-  const nodes = new Map<string, MethodNode & { count: number; total: number }>();
+  const nodes = new Map<string, MethodNode & { count: number; total: number; self: number; warn: Set<string> }>();
   const edges = new Map<string, CallEdge>();
   const roots: string[] = [];
 
-  for (const s of sorted) {
-    const sql = String(s.attrs['db.query.text'] ?? s.attrs['db.statement'] ?? '');
-    const svc = services.size > 1 && s.attrs['service.name'] ? `[${s.attrs['service.name']}] ` : '';
-    const matched = await spanMethod(s, entries);
-    const node = matched
-      ? { ...matched, detail: `${svc}${matched.detail}`.trim() }
-      : {
-          id: `span:${s.attrs['service.name'] ?? ''}:${s.name}:${sql}`, // one box per distinct query/call
-          name: s.name,
-          detail: `${svc}${s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? (svc ? '' : s.attrs['service.name']) ?? ''}`.trim(),
-          uri: '',
-          range: { start: 0, end: 0 },
-          code: sql,
-          external: false,
-          isInterface: false,
-          spanOnly: true,
-        };
-    const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0 };
-    nodes.set(node.id, entry);
-    nodeOf.set(s.spanId, node.id);
+  for (const [run, spans] of runs.entries()) {
+    const byId = new Map(spans.map((s) => [s.spanId, s]));
+    const services = new Set(spans.map((s) => s.attrs['service.name']).filter(Boolean));
+    const nodeOf = new Map<string, string>(); // spanId → node id
+    const perRun = new Map<string, number>(); // node id → spans in this run
 
-    const parentSpan = byId.get(s.parentId);
-    const parent = parentSpan ? nodeOf.get(s.parentId) : undefined;
-    if (!parent) roots.push(node.id);
-    // A span inside the same method as its parent (e.g. HTTP server span + controller action) is merged, not counted twice.
-    if (parent === node.id) continue;
-    entry.count++;
-    entry.total += s.end - s.start;
-    const crossSvc = !!(parentSpan && s.attrs['service.name'] && parentSpan.attrs['service.name'] !== s.attrs['service.name']);
-    if (parent) edges.set(`${parent}->${node.id}`, { from: parent, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
+    for (const s of [...spans].sort((a, b) => a.start - b.start)) {
+      const sql = String(s.attrs['db.query.text'] ?? s.attrs['db.statement'] ?? '');
+      const svc = services.size > 1 && s.attrs['service.name'] ? `[${s.attrs['service.name']}] ` : '';
+      const matched = await spanMethod(s, entries);
+      const node = matched
+        ? { ...matched, detail: `${svc}${matched.detail}`.trim() }
+        : {
+            id: `span:${s.attrs['service.name'] ?? ''}:${s.name}:${sql}`, // one box per distinct query/call
+            name: s.name,
+            detail: `${svc}${s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? (svc ? '' : s.attrs['service.name']) ?? ''}`.trim(),
+            uri: '',
+            range: { start: 0, end: 0 },
+            code: sql,
+            external: false,
+            isInterface: false,
+            spanOnly: true,
+          };
+      const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0, self: 0, warn: new Set<string>() };
+      nodes.set(node.id, entry);
+      nodeOf.set(s.spanId, node.id);
+      // Own time = time not spent in child spans (children may overlap, so never below 0).
+      const inChildren = spans.filter((c) => c.parentId === s.spanId).reduce((t, c) => t + c.end - c.start, 0);
+      entry.self += Math.max(0, s.end - s.start - inChildren);
+
+      const parentSpan = byId.get(s.parentId);
+      const parent = parentSpan ? nodeOf.get(s.parentId) : undefined;
+      if (!parent && run === 0) roots.push(node.id);
+      // A span inside the same method as its parent (e.g. HTTP server span + controller action) is merged, not counted twice.
+      if (parent === node.id) continue;
+      entry.count++;
+      entry.total += s.end - s.start;
+      perRun.set(node.id, (perRun.get(node.id) ?? 0) + 1);
+      const crossSvc = !!(parentSpan && s.attrs['service.name'] && parentSpan.attrs['service.name'] !== s.attrs['service.name']);
+      if (parent) edges.set(`${parent}->${node.id}`, { from: parent, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
+
+      // Outgoing HTTP calls from the same parent that ran strictly one after another.
+      const siblings = spans.filter((c) => c.parentId === s.parentId && outgoingHttp(c)).sort((a, b) => a.start - b.start);
+      if (parent && siblings.length > 1 && siblings[0] === s && siblings.every((c, i) => i === 0 || c.start >= siblings[i - 1].end))
+        nodes.get(parent)!.warn.add(`${siblings.length} outgoing HTTP calls ran one after another — could they run in parallel?`);
+    }
+    for (const [id, n] of perRun) {
+      const node = nodes.get(id)!;
+      if (n >= 3 && node.spanOnly) node.warn.add(`Ran ${n}× in one request — an N+1 query/call? Try loading everything in one go.`);
+    }
   }
 
+  const maxSelf = Math.max(1, ...[...nodes.values()].map((n) => n.self));
   return {
     root: roots[0],
-    nodes: [...nodes.values()].map(({ count, total, ...n }) => ({ ...n, timing: `${count > 1 ? `×${count} · ` : ''}${ms(total)}` })),
+    nodes: [...nodes.values()].map(({ count, total, self, warn, ...n }) => {
+      const avg = total / runs.length / 1000;
+      const times = +(count / runs.length).toFixed(1);
+      const before = baseline?.get(n.name);
+      const diff = before === undefined ? '' : ` (${avg >= before ? '+' : ''}${(avg - before).toFixed(1)})`;
+      return {
+        ...n,
+        timing: `${times > 1 ? `×${times} · ` : ''}${avg.toFixed(1)} ms${diff}${runs.length > 1 ? ' avg' : ''}`,
+        heat: self / maxSelf,
+        warnings: warn.size ? [...warn] : undefined,
+      };
+    }),
     edges: [...edges.values()],
     expanded: [...new Set([...edges.values()].map((e) => e.from))],
     pinned: roots.slice(1),
   };
 }
+
+/** Average ms per box name, for comparing the next run against this one. */
+export const timings = (flow: SavedFlow) => new Map(flow.nodes.map((n) => [n.name, Number(n.timing?.match(/([\d.]+) ms/)?.[1] ?? 0)]));
 
 export const dotnetSetup = `// FlowLens recording setup for ASP.NET Core (Development only).
 // dotnet add package OpenTelemetry.Extensions.Hosting
@@ -188,6 +223,66 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_ENDPOINT=http://loc
 node --require @opentelemetry/auto-instrumentations-node/register server.js
 
 # TypeScript / ESM: NODE_OPTIONS="--require @opentelemetry/auto-instrumentations-node/register" npm run dev
+`;
+
+/** xUnit test that runs the whole API in memory with everyone allowed in, so any endpoint can be recorded. */
+export const inMemoryTest = (verb = 'GET', path = '/api/your-endpoint', body = '') => `// FlowLens in-memory run for ASP.NET Core: no server, no real login, nothing changes in your app.
+// dotnet new xunit -n Api.FlowRuns && cd Api.FlowRuns
+// dotnet add reference ../Api/Api.csproj && dotnet add package Microsoft.AspNetCore.Mvc.Testing --version "10.*"   (your .NET version: 8.*, 9.*, …)
+// .NET 9 or older: add  public partial class Program { }  at the end of the API's Program.cs.
+// Start "FlowLens: Start Recording", then: dotnet test  → "FlowLens: Show Recorded Request".
+using System.Security.Claims;
+using System.Text;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization.Policy;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+public class FlowLensRuns(WebApplicationFactory<Program> factory) : IClassFixture<WebApplicationFactory<Program>>
+{
+    [Fact]
+    public async Task Run()
+    {
+        var client = factory.WithWebHostBuilder(b =>
+        {
+            b.UseEnvironment("Development"); // switches on the FlowLens OpenTelemetry setup
+            b.ConfigureServices(s =>
+            {
+                s.AddSingleton<IPolicyEvaluator, AllowEveryone>();
+                // Swap anything that needs real infrastructure here, e.g. an in-memory database.
+            });
+        }).CreateClient();
+
+        for (var i = 0; i < 10; i++)
+        {
+            var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod("${verb}"), "${path}")${
+              body ? ` { Content = new StringContent("""${body}""", Encoding.UTF8, "application/json") }` : ''
+            });
+            Console.WriteLine($"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
+        }
+    }
+}
+
+// Every request is "test-user" and passes every [Authorize] policy. Lives only in this test project.
+public class AllowEveryone : IPolicyEvaluator
+{
+    static readonly ClaimsPrincipal User = new(new ClaimsIdentity(
+        [new Claim(ClaimTypes.NameIdentifier, "test-user"), new Claim("sub", "test-user"), new Claim(ClaimTypes.Name, "test-user"), new Claim(ClaimTypes.Role, "Admin")],
+        "FlowLens"));
+
+    public Task<AuthenticateResult> AuthenticateAsync(AuthorizationPolicy policy, HttpContext context)
+    {
+        context.User = User;
+        return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(User, "FlowLens")));
+    }
+
+    public Task<PolicyAuthorizationResult> AuthorizeAsync(AuthorizationPolicy policy, AuthenticateResult authenticationResult, HttpContext context, object? resource) =>
+        Task.FromResult(PolicyAuthorizationResult.Success());
+}
 `;
 
 export const traceLabel = (spans: Span[]) => {
