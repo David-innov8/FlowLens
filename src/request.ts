@@ -151,6 +151,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
   let error = '';
   let took = 0;
   let response = '';
+  let grabbed = false;
 
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `FlowLens: ${req.verb} ${req.url}`, cancellable: true },
@@ -177,7 +178,15 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
               continue;
             }
           }
-          response = `${res.status} ${res.statusText}\n${(await res.text()).slice(0, 4000)}`;
+          const text = await res.text();
+          response = `${res.status} ${res.statusText}\n${text.slice(0, 4000)}`;
+          // A login endpoint answered with a JWT: keep it for the other endpoints.
+          const jwt = res.ok ? text.match(/"(?:access_?token|id_?token|token|jwt)"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"/i)?.[1] : undefined;
+          if (jwt && jwt !== token) {
+            token = jwt;
+            grabbed = true;
+            await ctx.secrets.store(TOKEN, jwt);
+          }
           took += Date.now() - t;
           statuses.set(res.status, (statuses.get(res.status) ?? 0) + 1);
           ids.push(traceId);
@@ -205,12 +214,15 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     return;
   }
 
+  if (grabbed)
+    vscode.window.showInformationMessage('FlowLens: saved the login token from the response — other endpoints will now send it. "FlowLens: Forget Saved Token" removes it.');
+
   // Exporters send in batches (≈5 s); wait for every call's recording.
   for (let waited = 0; waited < 15000 && ids.some((id) => !traces.has(id)); waited += 500) await sleep(500);
   await sleep(1000); // late child spans
   const runs = ids.filter((id) => traces.has(id)).map((id) => traces.get(id)!);
   const before = baselines.get(req.label);
-  const summary = `${[...statuses].map(([s, n]) => `${n}× ${s}`).join(', ')} · avg ${(took / Math.max(1, ids.length)).toFixed(0)} ms`;
+  const summary = `${[...statuses].map(([s, n]) => `${n}× ${s}`).join(', ')} · avg ${(took / Math.max(1, ids.length)).toFixed(0)} ms${grabbed ? ' · 🔑 token saved' : ''}`;
   const ok = [...statuses.keys()].every((s) => s < 400);
   log.info(`test request ${req.verb} ${req.url}: ${summary}, ${runs.length} recorded`);
   if (!runs.length) {

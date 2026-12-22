@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {

@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Background,
+  BaseEdge,
   Controls,
+  getBezierPath,
   Handle,
   MarkerType,
   MiniMap,
@@ -12,6 +14,7 @@ import {
   ReactFlowProvider,
   useReactFlow,
   type Edge,
+  type EdgeProps,
   type Node,
   type NodeProps,
 } from '@xyflow/react';
@@ -174,7 +177,33 @@ function MoreBox({ data: d }: NodeProps<More>) {
   );
 }
 
+// Playback: a dot travels down the arrow when the call starts (dot 0 → 1) and back when it returns.
+type DotData = { dot?: number; back?: boolean; failed?: boolean };
+function DataEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, markerEnd, style, label, data }: EdgeProps<Edge<DotData>>) {
+  const [d, labelX, labelY] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition });
+  const path = useRef<SVGPathElement>(null);
+  const dot = useRef<SVGCircleElement>(null);
+  useLayoutEffect(() => {
+    if (!path.current || !dot.current || data?.dot === undefined) return;
+    const p = path.current.getPointAtLength(data.dot * path.current.getTotalLength());
+    dot.current.setAttribute('cx', String(p.x));
+    dot.current.setAttribute('cy', String(p.y));
+  });
+  return (
+    <>
+      <BaseEdge path={d} markerEnd={markerEnd} style={style} label={label} labelX={labelX} labelY={labelY} />
+      {data?.dot !== undefined && (
+        <>
+          <path ref={path} d={d} fill="none" stroke="none" />
+          <circle ref={dot} r={7} className={data.back ? (data.failed ? 'dot failed' : 'dot back') : 'dot'} />
+        </>
+      )}
+    </>
+  );
+}
+
 const nodeTypes = { method: MethodBox, more: MoreBox };
+const edgeTypes = { data: DataEdge };
 const toggled = (s: Set<string>, id: string) => {
   const next = new Set(s);
   if (!next.delete(id)) next.add(id);
@@ -428,6 +457,16 @@ function Flow() {
   const started = new Set(steps.map((s) => s.id));
   const inTimeline = new Set(timeline.map((s) => s.id));
   const newest = steps.filter((s) => active.has(s.id)).at(-1)?.id;
+  const hop = total * 0.04; // one trip of a dot along an arrow, in recorded ms
+  const dotInto = (to: string): DotData => {
+    for (const s of steps) {
+      if (s.id !== to) continue;
+      const back = Math.max(s.end, s.start + hop);
+      if (t < s.start + hop) return { dot: (t - s.start) / hop };
+      if (t >= back && t < back + hop) return { dot: 1 - (t - back) / hop, back: true, failed: s.error };
+    }
+    return {};
+  };
   useEffect(() => {
     if (!playing || !total) return;
     let last = performance.now();
@@ -550,6 +589,8 @@ function Flow() {
     const th = paths.findIndex((p) => p.has(e.from) && p.has(e.to));
     return {
       id: `${e.from}->${e.to}`,
+      type: 'data',
+      data: dotInto(e.to),
       source: e.from,
       target: e.to,
       animated: th >= 0 || active.has(e.to),
@@ -642,6 +683,7 @@ function Flow() {
           nodes={flowNodes}
           edges={flowEdges}
           nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
           nodesDraggable={false}
           nodesConnectable={false}
           onlyRenderVisibleElements={!exporting}

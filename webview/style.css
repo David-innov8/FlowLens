@@ -274,6 +274,21 @@ body,
   box-shadow: 0 0 16px 4px #e51400;
 }
 
+.dot {
+  fill: #56b4e9;
+  filter: drop-shadow(0 0 5px #56b4e9);
+}
+
+.dot.back {
+  fill: #009e73;
+  filter: drop-shadow(0 0 5px #009e73);
+}
+
+.dot.failed {
+  fill: #e51400;
+  filter: drop-shadow(0 0 5px #e51400);
+}
+
 .box.waiting {
   opacity: 0.3;
 }
