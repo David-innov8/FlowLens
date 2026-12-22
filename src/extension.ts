@@ -1,10 +1,10 @@
 import * as vscode from 'vscode';
-import { findEntryPoints, resolveEntry } from './entrypoints';
+import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
 import { log } from './log';
 import { isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
 import { dotnetSetup, goSetup, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
-import { forgetToken, replay, sendTestRequest } from './request';
+import { forgetToken, replay, run, sendTestRequest, targetFor, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
@@ -12,9 +12,18 @@ const MAX_THREADS = 50;
 
 let panel: vscode.WebviewPanel | undefined;
 let initial: ToWebview | undefined; // what a freshly loaded webview should show
+const bar = new Map<string, ToWebview>(); // Run bar state (target, last result), re-sent to a fresh webview
 let shownSession: vscode.DebugSession | undefined;
+let ext: vscode.ExtensionContext;
+let ui: RunUi;
 const post = (msg: ToWebview) => panel?.webview.postMessage(msg);
+const toBar = (msg: ToWebview) => {
+  if (msg.type === 'run:target') bar.clear();
+  bar.set(msg.type, msg);
+  post(msg);
+};
 const config = () => vscode.workspace.getConfiguration('flowlens');
+const hidden = () => config().get<string[]>('hideCalls', []);
 
 const sourceBreakpoints = () =>
   vscode.debug.breakpoints.filter((b): b is vscode.SourceBreakpoint => b instanceof vscode.SourceBreakpoint);
@@ -37,6 +46,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       return;
     }
     initial = msg;
+    bar.clear();
     if (panel) {
       panel.reveal();
       post(msg);
@@ -81,6 +91,21 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (!isRecording()) await vscode.commands.executeCommand('flowlens.startRecording');
     return isRecording();
   };
+  ext = ctx;
+  ui = {
+    record,
+    show: (flow, request) => {
+      open({ type: 'graph:load', flow });
+      toBar({ type: 'run:target', request });
+    },
+    result: (summary, response, ok) => toBar({ type: 'run:result', summary, response, ok }),
+  };
+  // Diagram starts at an HTTP endpoint → fill the Run bar with it.
+  const offerRun = async (root: MethodNode | undefined, entry?: EntryPoint) => {
+    entry ??= root && (await findEntryPoints(vscode.Uri.parse(root.uri))).find((e) => e.uri.toString() === root.uri && e.pos.line >= root.range.start && e.pos.line <= root.range.end);
+    const request = entry && (await targetFor(ctx, entry));
+    if (request && initial?.type === 'graph:init' && initial.node.id === root?.id) toBar({ type: 'run:target', request });
+  };
 
   checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
 
@@ -89,7 +114,9 @@ export function activate(ctx: vscode.ExtensionContext) {
     status,
     { dispose: stopRecording },
     vscode.commands.registerCommand('flowlens.showLog', () => log.show()),
-    vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('flowlens.ai') && post({ type: 'config', ai: config().get('ai.enabled', true) })),
+    vscode.workspace.onDidChangeConfiguration(
+      (e) => e.affectsConfiguration('flowlens') && post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden() }),
+    ),
     // Saved file → refresh its boxes (code and line numbers) in the open diagram.
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
       const stale = [...known.values()].map((k) => k.node).filter((n) => n.uri === doc.uri.toString());
@@ -101,8 +128,9 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand('flowlens.showFlow', async (uri?: vscode.Uri, pos?: vscode.Position) => {
       const editor = vscode.window.activeTextEditor;
       known.clear();
-      if (uri && pos) openRoot(await rootAt(uri, pos));
-      else openRoot(editor && (await rootAt(editor.document.uri, editor.selection.active)));
+      const root = uri && pos ? await rootAt(uri, pos) : editor && (await rootAt(editor.document.uri, editor.selection.active));
+      openRoot(root);
+      offerRun(root).catch((e) => log.warn(`run bar: ${e}`));
     }),
     vscode.commands.registerCommand('flowlens.copySetup', copySetup),
     // "▶ Flow" above controller actions, handlers, hub methods and Go HTTP handlers.
@@ -129,7 +157,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand('flowlens.showEntryPoints', async () => {
       const entries = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Window, title: 'FlowLens: finding entry points' },
-        findEntryPoints,
+        () => findEntryPoints(),
       );
       log.info(`found ${entries.length} entry points`);
       if (!entries.length) {
@@ -149,6 +177,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         return;
       }
       openRoot(root);
+      offerRun(root, pick.e).catch((e) => log.warn(`run bar: ${e}`));
     }),
     vscode.commands.registerCommand('flowlens.startRecording', async () => {
       const port = config().get('recording.port', 4318);
@@ -172,10 +201,8 @@ export function activate(ctx: vscode.ExtensionContext) {
         .showInformationMessage(`FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`, 'Copy setup for my app')
         .then((choice) => choice && copySetup());
     }),
-    vscode.commands.registerCommand('flowlens.sendRequest', async () =>
-      sendTestRequest(ctx, await findEntryPoints(), record, (flow) => open({ type: 'graph:load', flow })),
-    ),
-    vscode.commands.registerCommand('flowlens.replayRequest', () => replay(ctx, record, (flow) => open({ type: 'graph:load', flow }))),
+    vscode.commands.registerCommand('flowlens.sendRequest', async () => sendTestRequest(ctx, await findEntryPoints(), ui)),
+    vscode.commands.registerCommand('flowlens.replayRequest', () => replay(ctx, ui)),
     vscode.commands.registerCommand('flowlens.forgetToken', () => forgetToken(ctx)),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();
@@ -233,7 +260,8 @@ async function route(msg: ToExtension) {
   switch (msg.type) {
     case 'ready':
       if (initial) post(initial);
-      post({ type: 'config', ai: config().get('ai.enabled', true) });
+      bar.forEach(post);
+      post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden() });
       sendBreakpoints();
       showStack(vscode.debug.activeStackItem);
       break;
@@ -273,6 +301,10 @@ async function route(msg: ToExtension) {
       return savePng(msg.dataUrl);
     case 'flow:ai':
       return askAi(msg.flow, msg.mode);
+    case 'request:run':
+      return run(ext, msg.request, ui);
+    case 'request:pick':
+      return vscode.commands.executeCommand('flowlens.sendRequest');
   }
 }
 

@@ -64,6 +64,21 @@ test('decodes OTLP JSON', () => {
   assert.deepEqual(s, { traceId: 't1', spanId: 's1', parentId: '', name: 'q', start: 1000, end: 3000, attrs: { 'service.name': 'api', n: 7 } });
 });
 
+test('decodes failed spans: status message, else the exception message', () => {
+  const status = (message: string) => field(15, [...(message ? field(2, text(message)) : []), ...varint(3 * 8), ...varint(2)]);
+  const exception = field(11, [...field(2, text('exception')), ...field(3, field(1, text('exception.message')).concat(field(2, field(1, text('NullRef')))))]);
+  const body = field(1, field(2, [...field(2, [...field(5, text('a')), ...status('boom')]), ...field(2, [...field(5, text('b')), ...exception, ...status('')]), ...field(2, field(5, text('ok')))]));
+  assert.deepEqual(decodeProtobuf(new Uint8Array(body)).map((s) => s.error), ['boom', 'NullRef', undefined]);
+
+  const [s] = decodeJson(
+    JSON.stringify({
+      resourceSpans: [{ scopeSpans: [{ spans: [{ traceId: 't', spanId: 's', name: 'q', startTimeUnixNano: '0', endTimeUnixNano: '0', status: { code: 'STATUS_CODE_ERROR' }, events: [{ name: 'exception', attributes: [{ key: 'exception.message', value: { stringValue: 'Timeout' } }] }] }] }] }],
+    }),
+  );
+  assert.equal(s.error, 'Timeout');
+  assert.equal(redact({ ...s, error: 'No user a@b.com' }).error, 'No user {email}');
+});
+
 test('isRequest: real requests yes, health checks / outgoing calls / jobs no', () => {
   assert.ok(isRequest([span({ 'http.route': 'api/wallets/{id}' })]));
   assert.ok(isRequest([span({ 'url.path': '/api/pay' })]));

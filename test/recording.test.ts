@@ -34,3 +34,16 @@ test('recorded runs: averages, heat, N+1 and one-after-another warnings, before/
   const second = await traceFlow([run(1_000)], timings(first));
   assert.equal(second.nodes.find((n) => n.name === 'SELECT')!.timing, '×3 · 3.0 ms (-6.0)');
 });
+
+test('recorded runs: per-call stats, failures and the playback timeline of the typical run', async () => {
+  const failing = run(3_000).map((s) => (s.spanId === 'h2' ? { ...s, error: 'Timeout' } : s));
+  const flow = await traceFlow([run(4_000), failing, run(2_000)]);
+  const box = (name: string) => flow.nodes.find((n) => n.name === name)!;
+  assert.deepEqual(box('SELECT').stats, { calls: 3, avg: 3, min: 2, max: 4 });
+  assert.equal(box('GET prices').error, '1 of 3 runs failed: Timeout');
+  assert.equal(box('GET prices').code, 'http://prices/1');
+  assert.equal(box('GET users').error, undefined);
+  // Median run = the failing one (3 ms queries); times in ms from the start of the request.
+  assert.deepEqual(flow.timeline!.find((s) => s.id === box('GET prices').id), { id: box('GET prices').id, start: 2.5, end: 3.5, error: true });
+  assert.deepEqual(flow.timeline!.filter((s) => s.id === box('SELECT').id).map((s) => [s.start, s.end]), [[4, 7], [9, 12], [14, 17]]);
+});

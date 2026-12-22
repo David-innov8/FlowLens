@@ -10,7 +10,8 @@ See your app as a clickable diagram of methods (boxes) and calls (arrows), with 
 - **Find slow spots** — `FlowLens: Send Test Request` calls an endpoint of your locally running app (1, 10 or 50×) and opens the recorded flow: red boxes = where the time goes, ⚠ = repeated SQL/HTTP (N+1) or HTTP calls that could run in parallel. Change code, then `Replay Last Test Request` shows `(+/− ms)` per box. Recorded traffic with several runs of one endpoint can be opened as an average too.
 - **Share** — save as `.flowlens.json`, copy as Mermaid, or export PNG.
 - **AI** — Explain / Ask about the flow on screen (uses the editor's language model, or copies the prompt). Turn off with `"flowlens.ai.enabled": false`.
-- **Big diagrams** — `Find…` box dims everything that doesn't match (Enter = next match). Keyboard: arrows move between boxes, Enter opens the code, `+` / `-` expand / collapse.
+- **Run it from the diagram** — opening the flow of an HTTP endpoint shows a Run bar (verb, URL, body, 1/10/50×, ▶ Run, status and response). After a run, the player (⏮ ▶ ⏭, 0.5–2×, slider) replays the typical run: boxes light up in the real order, parallel calls together, failed ones in red (✖ + error message).
+- **Big diagrams** — boxes show just their name; `{}` (or Enter) shows the code. A box shows at most 8 calls (slowest first when recorded) plus “+N more”. `Hide noise` hides logging, mapping, guards and `Ok()`-style helpers (add your own with `"flowlens.hideCalls"`). `Focus` shows only the path to the selected box, with breadcrumbs. `Tree` lists every call; click one to jump there. `↓ Down` / `→ Right` flips the layout. Click a box for its details: calls per request, avg/min/max ms, error, file:line. `Find…` dims everything that doesn't match. Keyboard: arrows follow the arrows, `+` / `-` expand / collapse, Esc deselects.
 - **Stays fresh** — saving a file updates its boxes; opening a saved flow finds moved methods by name.
 
 ## Install (prebuilt)

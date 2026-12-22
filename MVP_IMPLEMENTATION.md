@@ -179,6 +179,16 @@ Open tickets:
 - `.NET in-memory test` snippet: `WebApplicationFactory` + `IPolicyEvaluator` that allows everyone. Verified: 10× 200 on an `[Authorize(Roles = "Admin")]` endpoint (500 without it), recordings arrive. Package must match the .NET version (`--version "10.*"`).
 - Redaction now also covers emails/long numbers in `url.path` and span names, and `user.*`/`email`/`phone` attributes.
 
+## Post-MVP 6 — Usable on big codebases, run and watch
+
+- Compact boxes (header only); code per box via `{}`/Enter, all via `Code`, always on paused frames. First view never below 50% zoom.
+- Max 8 calls per box (by heat, else code order) + “+N more (Class (n) · …)”; `Hide noise` (built-in patterns + `flowlens.hideCalls`; never root/pinned).
+- `Focus` (path to selected box + its calls), breadcrumbs, `Tree` sidebar (DFS ignoring the limit; click → reveal + centre), TB/LR toggle (stored), arrow keys follow the layout.
+- Run bar in the webview: `run:target` (after a test request, or when the root is an HTTP endpoint in the same file) → `request:run`; localhost check moved into `run()`; `run:result` with status summary + first 4000 chars of the response.
+- OTLP span status (protobuf field 15, JSON `status`) + `exception` events → `Span.error` (redacted). `traceFlow` adds `error` ("2 of 10 runs failed: …"), `stats` (avg/min/max per call) and URL as code of outgoing HTTP boxes.
+- `timeline` (median run, ms from start) → player: rAF, 1× ≈ 5 s, short steps stay lit ≥4% of the run, edges into busy boxes animate, view follows the newest busy box. Saved with the flow.
+- Verified: tests (status decoding, stats, timeline), webview in a browser (limit, noise, tree reveal, focus fit, LR, playback, run bar). Not yet in a real VS Code window.
+
 ## Known MVP Limits
 
 - Debug-stack highlights of a moved box return on the next pause.

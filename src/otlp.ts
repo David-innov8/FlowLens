@@ -9,6 +9,7 @@ export type Span = {
   start: number; // µs since epoch
   end: number;
   attrs: Record<string, string | number | boolean>;
+  error?: string; // span status = error: message, exception text or "error"
 };
 
 export const traces = new Map<string, Span[]>();
@@ -40,7 +41,7 @@ export function redact(s: Span): Span {
     else if (/^(url\.(full|query|path)|http\.(url|target))$/.test(k)) attrs[k] = personal(v.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?'));
     else attrs[k] = v;
   }
-  return { ...s, name: personal(s.name), attrs };
+  return { ...s, name: personal(s.name), attrs, ...(s.error && { error: personal(s.error) }) };
 }
 
 function evict() {
@@ -116,6 +117,9 @@ export function decodeProtobuf(body: Uint8Array): Span[] {
       for (const sp of fields(f.bytes)) {
         if (sp.no !== 2) continue;
         const s: Span = { traceId: '', spanId: '', parentId: '', name: '', start: 0, end: 0, attrs: { ...resource } };
+        let exception: string | undefined;
+        let failed = false;
+        let message = '';
         for (const p of fields(sp.bytes)) {
           if (p.no === 1) s.traceId = hex(p.bytes);
           if (p.no === 2) s.spanId = hex(p.bytes);
@@ -124,7 +128,19 @@ export function decodeProtobuf(body: Uint8Array): Span[] {
           if (p.no === 7) s.start = micros(p.bytes);
           if (p.no === 8) s.end = micros(p.bytes);
           if (p.no === 9) Object.assign(s.attrs, Object.fromEntries([keyValue(p.bytes)]));
+          if (p.no === 11) {
+            // Event "exception" → exception.message
+            const ev = fields(p.bytes);
+            if (ev.some((f) => f.no === 2 && str(f.bytes) === 'exception'))
+              for (const a of ev) if (a.no === 3) exception ??= keyValue(a.bytes)[0] === 'exception.message' ? String(keyValue(a.bytes)[1]) : undefined;
+          }
+          if (p.no === 15) {
+            const st = fields(p.bytes);
+            failed = st.some((f) => f.no === 3 && f.n === 2);
+            message = str(st.find((f) => f.no === 2)?.bytes ?? new Uint8Array());
+          }
         }
+        if (failed) s.error = message || exception || String(s.attrs['error.type'] ?? 'error');
         spans.push(s);
       }
     }
@@ -141,6 +157,8 @@ type JsonSpan = {
   startTimeUnixNano: string;
   endTimeUnixNano: string;
   attributes?: JsonKV[];
+  status?: { code?: number | string; message?: string };
+  events?: { name: string; attributes?: JsonKV[] }[];
 };
 type JsonRequest = { resourceSpans?: { resource?: { attributes?: JsonKV[] }; scopeSpans?: { spans?: JsonSpan[] }[] }[] };
 
@@ -151,15 +169,21 @@ export function decodeJson(text: string): Span[] {
   return ((JSON.parse(text) as JsonRequest).resourceSpans ?? []).flatMap((rs) => {
     const resource = jsonAttrs(rs.resource?.attributes);
     return (rs.scopeSpans ?? []).flatMap((ss) =>
-      (ss.spans ?? []).map((s): Span => ({
-        traceId: s.traceId,
-        spanId: s.spanId,
-        parentId: s.parentSpanId ?? '',
-        name: s.name,
-        start: Number(BigInt(s.startTimeUnixNano) / 1000n),
-        end: Number(BigInt(s.endTimeUnixNano) / 1000n),
-        attrs: { ...resource, ...jsonAttrs(s.attributes) },
-      })),
+      (ss.spans ?? []).map((s): Span => {
+        const attrs = { ...resource, ...jsonAttrs(s.attributes) };
+        const exception = jsonAttrs(s.events?.find((e) => e.name === 'exception')?.attributes)['exception.message'];
+        const failed = s.status?.code === 2 || s.status?.code === 'STATUS_CODE_ERROR';
+        return {
+          traceId: s.traceId,
+          spanId: s.spanId,
+          parentId: s.parentSpanId ?? '',
+          name: s.name,
+          start: Number(BigInt(s.startTimeUnixNano) / 1000n),
+          end: Number(BigInt(s.endTimeUnixNano) / 1000n),
+          attrs,
+          ...(failed && { error: String(s.status?.message || exception || attrs['error.type'] || 'error') }),
+        };
+      }),
     );
   });
 }

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { known, localFile, methodAt, methodKinds } from './graph';
 import type { Span } from './otlp';
-import type { CallEdge, MethodNode, SavedFlow } from './types';
+import type { CallEdge, MethodNode, SavedFlow, Step } from './types';
 
 const ms = (micros: number) => `${(micros / 1000).toFixed(1)} ms`;
 const norm = (route: string) => route.toLowerCase().replace(/\/+/g, '/').replace(/\/$/, '');
@@ -48,11 +48,17 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
   known.clear();
   let cached: Promise<EntryPoint[]> | undefined;
   const entries = () => (cached ??= findEntryPoints());
-  const nodes = new Map<string, MethodNode & { count: number; total: number; self: number; warn: Set<string> }>();
+  type Acc = { count: number; total: number; self: number; min: number; max: number; warn: Set<string>; failed: Set<number>; message: string };
+  const nodes = new Map<string, MethodNode & Acc>();
   const edges = new Map<string, CallEdge>();
   const roots: string[] = [];
+  // Playback uses the typical run: the median by total duration.
+  const span = (spans: Span[]) => Math.max(...spans.map((s) => s.end)) - Math.min(...spans.map((s) => s.start));
+  const median = runs.indexOf([...runs].sort((a, b) => span(a) - span(b))[Math.floor(runs.length / 2)]);
+  const timeline: Step[] = [];
 
   for (const [run, spans] of runs.entries()) {
+    const t0 = Math.min(...spans.map((s) => s.start));
     const byId = new Map(spans.map((s) => [s.spanId, s]));
     const services = new Set(spans.map((s) => s.attrs['service.name']).filter(Boolean));
     const nodeOf = new Map<string, string>(); // spanId → node id
@@ -70,14 +76,19 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
             detail: `${svc}${s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? (svc ? '' : s.attrs['service.name']) ?? ''}`.trim(),
             uri: '',
             range: { start: 0, end: 0 },
-            code: sql,
+            code: sql || String(s.attrs['url.full'] ?? ''),
             external: false,
             isInterface: false,
             spanOnly: true,
           };
-      const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0, self: 0, warn: new Set<string>() };
+      const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0, self: 0, min: Infinity, max: 0, warn: new Set<string>(), failed: new Set<number>(), message: '' };
       nodes.set(node.id, entry);
       nodeOf.set(s.spanId, node.id);
+      if (s.error) {
+        entry.failed.add(run);
+        entry.message = s.error;
+      }
+      if (run === median) timeline.push({ id: node.id, start: (s.start - t0) / 1000, end: (s.end - t0) / 1000, ...(s.error && { error: true }) });
       // Own time = time not spent in child spans (children may overlap, so never below 0).
       const inChildren = spans.filter((c) => c.parentId === s.spanId).reduce((t, c) => t + c.end - c.start, 0);
       entry.self += Math.max(0, s.end - s.start - inChildren);
@@ -89,6 +100,8 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
       if (parent === node.id) continue;
       entry.count++;
       entry.total += s.end - s.start;
+      entry.min = Math.min(entry.min, s.end - s.start);
+      entry.max = Math.max(entry.max, s.end - s.start);
       perRun.set(node.id, (perRun.get(node.id) ?? 0) + 1);
       const crossSvc = !!(parentSpan && s.attrs['service.name'] && parentSpan.attrs['service.name'] !== s.attrs['service.name']);
       if (parent) edges.set(`${parent}->${node.id}`, { from: parent, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
@@ -107,21 +120,25 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
   const maxSelf = Math.max(1, ...[...nodes.values()].map((n) => n.self));
   return {
     root: roots[0],
-    nodes: [...nodes.values()].map(({ count, total, self, warn, ...n }) => {
+    nodes: [...nodes.values()].map(({ count, total, self, min, max, warn, failed, message, ...n }) => {
       const avg = total / runs.length / 1000;
       const times = +(count / runs.length).toFixed(1);
       const before = baseline?.get(n.name);
       const diff = before === undefined ? '' : ` (${avg >= before ? '+' : ''}${(avg - before).toFixed(1)})`;
+      const round = (micros: number) => +(micros / 1000).toFixed(1);
       return {
         ...n,
         timing: `${times > 1 ? `×${times} · ` : ''}${avg.toFixed(1)} ms${diff}${runs.length > 1 ? ' avg' : ''}`,
         heat: self / maxSelf,
         warnings: warn.size ? [...warn] : undefined,
+        error: failed.size ? `${runs.length > 1 ? `${failed.size} of ${runs.length} runs failed: ` : ''}${message}` : undefined,
+        stats: count ? { calls: times, avg: round(total / count), min: round(min), max: round(max) } : undefined,
       };
     }),
     edges: [...edges.values()],
     expanded: [...new Set([...edges.values()].map((e) => e.from))],
     pinned: roots.slice(1),
+    timeline,
   };
 }
 

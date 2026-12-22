@@ -16,6 +16,7 @@ function mapUris(flow: SavedFlow, f: (uri: string) => string): SavedFlow {
     edges: flow.edges.map((e) => ({ ...e, from: id(e.from), to: id(e.to) })),
     expanded: flow.expanded.map(id),
     pinned: flow.pinned.map(id),
+    timeline: flow.timeline?.map((s) => ({ ...s, id: id(s.id) })),
   };
 }
 

@@ -4,9 +4,15 @@ import { resolveEntry, type EntryPoint } from './entrypoints';
 import { log } from './log';
 import { traces } from './otlp';
 import { inMemoryTest, timings, traceFlow } from './recording';
-import type { SavedFlow } from './types';
+import type { SavedFlow, TestRequest } from './types';
 
-type TestRequest = { label: string; verb: string; url: string; body: string; times: number };
+/** How a run talks to the editor: start recording, show the diagram, report the result in the Run bar. */
+export type RunUi = {
+  record: () => Promise<boolean>;
+  show: (flow: SavedFlow, req: TestRequest) => void;
+  result: (summary: string, response: string, ok: boolean) => void;
+};
+
 let last: TestRequest | undefined;
 const baselines = new Map<string, Map<string, number>>(); // endpoint → box name → avg ms of the previous run
 const TOKEN = 'flowlens.token';
@@ -67,10 +73,22 @@ async function guessBaseUrl() {
   return 'http://localhost:5000';
 }
 
+const isHttp = (e: EntryPoint) => /^(GET|POST|PUT|DELETE|PATCH) \//.test(e.label);
+const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|[\w-]+\.localhost)(:\d+)?(\/|$)/;
+
+/** Run bar defaults for a diagram that starts at an HTTP endpoint (route values = 1, example body). */
+export async function targetFor(ctx: vscode.ExtensionContext, entry: EntryPoint): Promise<TestRequest | undefined> {
+  if (!isHttp(entry)) return;
+  const [verb, route] = entry.label.split(' ');
+  const base: string = ctx.workspaceState.get('flowlens.baseUrl') ?? (await guessBaseUrl());
+  const body = /^(POST|PUT|PATCH)$/.test(verb) ? await exampleBody(entry) : '';
+  return { label: entry.label, verb, url: base.replace(/\/$/, '') + route.replace(/\{[^}]+\}|:\w+/g, '1'), body, times: 1 };
+}
+
 /** Calls an endpoint of the app running on this machine (N times), then opens the recorded flow with slow spots marked. */
-export async function sendTestRequest(ctx: vscode.ExtensionContext, entries: EntryPoint[], record: () => Promise<boolean>, show: (flow: SavedFlow) => void) {
+export async function sendTestRequest(ctx: vscode.ExtensionContext, entries: EntryPoint[], ui: RunUi) {
   const pick = await vscode.window.showQuickPick(
-    entries.filter((e) => /^(GET|POST|PUT|DELETE|PATCH) \//.test(e.label)).map((e) => ({ label: e.label, description: e.description, e })),
+    entries.filter(isHttp).map((e) => ({ label: e.label, description: e.description, e })),
     { placeHolder: 'Which endpoint should FlowLens call?', matchOnDescription: true },
   );
   if (!pick) return;
@@ -80,11 +98,6 @@ export async function sendTestRequest(ctx: vscode.ExtensionContext, entries: Ent
     value: ctx.workspaceState.get('flowlens.baseUrl') ?? (await guessBaseUrl()),
   });
   if (!base) return;
-  if (!/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|[\w-]+\.localhost)(:\d+)?\/?$/.test(base)) {
-    vscode.window.showErrorMessage('FlowLens only sends test requests to your own machine (localhost).');
-    return;
-  }
-  ctx.workspaceState.update('flowlens.baseUrl', base);
 
   let path = route;
   for (const p of route.match(/\{[^}]+\}|:\w+/g) ?? []) {
@@ -104,17 +117,16 @@ export async function sendTestRequest(ctx: vscode.ExtensionContext, entries: Ent
     { placeHolder: 'How many times?' },
   );
   if (!times) return;
-  last = { label: pick.e.label, verb, url: base.replace(/\/$/, '') + path, body, times: times.n };
-  await run(ctx, last, record, show);
+  await run(ctx, { label: pick.e.label, verb, url: base.replace(/\/$/, '') + path, body, times: times.n }, ui);
 }
 
 /** Sends the last test request again and shows what got faster or slower. */
-export async function replay(ctx: vscode.ExtensionContext, record: () => Promise<boolean>, show: (flow: SavedFlow) => void) {
+export async function replay(ctx: vscode.ExtensionContext, ui: RunUi) {
   if (!last) {
     vscode.window.showInformationMessage('FlowLens: send a test request first ("FlowLens: Send Test Request").');
     return;
   }
-  await run(ctx, last, record, show);
+  await run(ctx, last, ui);
 }
 
 export const forgetToken = async (ctx: vscode.ExtensionContext) => {
@@ -122,14 +134,23 @@ export const forgetToken = async (ctx: vscode.ExtensionContext) => {
   vscode.window.showInformationMessage('FlowLens: saved token removed.');
 };
 
-async function run(ctx: vscode.ExtensionContext, req: TestRequest, record: () => Promise<boolean>, show: (flow: SavedFlow) => void) {
-  if (!(await record())) return;
+/** Sends the request `times` times with its own trace ids, waits for the recordings, opens the averaged flow. */
+export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: RunUi) {
+  if (!local.test(req.url)) {
+    ui.result('FlowLens only sends test requests to your own machine (localhost).', '', false);
+    vscode.window.showErrorMessage('FlowLens only sends test requests to your own machine (localhost).');
+    return;
+  }
+  ctx.workspaceState.update('flowlens.baseUrl', new URL(req.url).origin);
+  last = req;
+  if (!(await ui.record())) return ui.result('Recording could not start — see Output → FlowLens.', '', false);
   const ids: string[] = [];
   const statuses = new Map<number, number>();
   let token = await ctx.secrets.get(TOKEN);
   let asked = false;
   let error = '';
   let took = 0;
+  let response = '';
 
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `FlowLens: ${req.verb} ${req.url}`, cancellable: true },
@@ -156,6 +177,7 @@ async function run(ctx: vscode.ExtensionContext, req: TestRequest, record: () =>
               continue;
             }
           }
+          response = `${res.status} ${res.statusText}\n${(await res.text()).slice(0, 4000)}`;
           took += Date.now() - t;
           statuses.set(res.status, (statuses.get(res.status) ?? 0) + 1);
           ids.push(traceId);
@@ -170,6 +192,7 @@ async function run(ctx: vscode.ExtensionContext, req: TestRequest, record: () =>
 
   if (error) {
     log.error(`test request ${req.verb} ${req.url} failed: ${error}`);
+    ui.result(`Couldn't reach the app: ${error}`, '', false);
     const choice = await vscode.window.showErrorMessage(
       `FlowLens: couldn't reach ${req.url} (${error}). Is the app running${req.url.startsWith('https') ? ' (try its http:// address)' : ''}? .NET apps can also run in memory, no server or login needed.`,
       'Copy .NET in-memory test',
@@ -186,9 +209,12 @@ async function run(ctx: vscode.ExtensionContext, req: TestRequest, record: () =>
   for (let waited = 0; waited < 15000 && ids.some((id) => !traces.has(id)); waited += 500) await sleep(500);
   await sleep(1000); // late child spans
   const runs = ids.filter((id) => traces.has(id)).map((id) => traces.get(id)!);
-  const summary = [...statuses].map(([s, n]) => `${n}× ${s}`).join(', ');
-  log.info(`test request ${req.verb} ${req.url}: ${summary}, avg ${(took / Math.max(1, ids.length)).toFixed(0)} ms, ${runs.length} recorded`);
+  const before = baselines.get(req.label);
+  const summary = `${[...statuses].map(([s, n]) => `${n}× ${s}`).join(', ')} · avg ${(took / Math.max(1, ids.length)).toFixed(0)} ms`;
+  const ok = [...statuses.keys()].every((s) => s < 400);
+  log.info(`test request ${req.verb} ${req.url}: ${summary}, ${runs.length} recorded`);
   if (!runs.length) {
+    ui.result(`${summary} · no recording arrived`, response, ok);
     const choice = await vscode.window.showWarningMessage(
       `FlowLens: got ${summary}, but no recording arrived. Does your app have the OpenTelemetry setup?`,
       'Copy setup',
@@ -196,11 +222,8 @@ async function run(ctx: vscode.ExtensionContext, req: TestRequest, record: () =>
     if (choice) vscode.commands.executeCommand('flowlens.copySetup');
     return;
   }
-  const before = baselines.get(req.label);
   const flow = await traceFlow(runs, before);
   baselines.set(req.label, timings(flow));
-  show(flow);
-  vscode.window.showInformationMessage(
-    `FlowLens: ${summary} · avg ${(took / ids.length).toFixed(0)} ms. Red boxes = slow, ⚠ = possible problem${before ? ', (+/−) = change since last run' : ''}.`,
-  );
+  ui.show(flow, req);
+  ui.result(`${summary}${before ? ' · (+/−) = vs last run' : ''}`, response, ok);
 }

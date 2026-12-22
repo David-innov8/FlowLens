@@ -19,7 +19,7 @@ import dagre from '@dagrejs/dagre';
 import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
-import type { CallEdge, MethodNode, SavedFlow, ThreadStack, ToExtension, ToWebview } from '../src/types';
+import type { CallEdge, MethodNode, SavedFlow, Step, TestRequest, ThreadStack, ToExtension, ToWebview } from '../src/types';
 
 declare function acquireVsCodeApi(): { postMessage(msg: ToExtension): void };
 const vscode = acquireVsCodeApi();
@@ -29,13 +29,26 @@ const LINE = 17;
 const HEADER = 34;
 const MAX_LINES = 20;
 const SCROLLBAR = 16;
-const heightOf = (n: MethodNode) =>
-  n.code ? HEADER + Math.min(n.code.split('\n').length, MAX_LINES) * LINE + 8 + SCROLLBAR : HEADER;
+const LIMIT = 8; // calls shown per box before "+N more"
+const heightOf = (n: MethodNode, code: boolean) =>
+  code && n.code ? HEADER + Math.min(n.code.split('\n').length, MAX_LINES) * LINE + 8 + SCROLLBAR : HEADER;
 // Okabe–Ito palette: distinguishable with colour blindness. Threads are also numbered, so colour is never the only clue.
 const THREAD_COLORS = ['#E69F00', '#56B4E9', '#009E73', '#CC79A7', '#0072B2', '#D55E00', '#F0E442'];
 const threadColor = (i: number) => THREAD_COLORS[i % THREAD_COLORS.length];
 const canExpand = (n: MethodNode) => !n.external && !n.spanOnly && n.detail !== 'middleware' && n.detail !== 'filter';
+const short = (name: string) => name.replace(/[(<].*/, '');
+// "Hide noise": logging, mapping, guards and result helpers. Matched against "Method" and "Class.Method".
+const NOISE = [
+  /^Log(Information|Warning|Error|Debug|Trace|Critical)?$/,
+  /^(Map|ProjectTo)$/,
+  /^ThrowIf\w*$/,
+  /^(Ok|BadRequest|NotFound|NoContent|Created\w*|Unauthorized|Forbid|StatusCode)$/,
+  /^(ToString|Equals|GetHashCode|Dispose)$/,
+  /^Guard\./,
+];
+const VERBS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
+type Dir = 'TB' | 'LR';
 type Theme = 'auto' | 'light' | 'dark';
 const THEMES: Record<Theme, [label: string, next: Theme]> = {
   auto: ['◐ Auto', 'light'],
@@ -54,17 +67,35 @@ type BoxData = MethodNode & {
   threads: number[]; // index of each thread that passes through this box
   focused: boolean;
   dim: boolean; // doesn't match the search
+  showCode: boolean;
+  dir: Dir;
+  playing: boolean; // busy at this moment of the playback
+  waiting: boolean; // not started yet in the playback
   onToggle: () => void;
+  onCode: () => void;
 };
 type Box = Node<BoxData, 'method'>;
+type MoreData = { count: number; groups: string; dir: Dir; onClick: () => void };
+type More = Node<MoreData, 'more'>;
 
 function MethodBox({ data: d }: NodeProps<Box>) {
-  const cls = ['box', d.paused && 'paused', d.external && 'external', d.spanOnly && 'span', d.focused && 'focused', d.dim && 'dim']
+  const cls = [
+    'box',
+    d.paused && 'paused',
+    d.external && 'external',
+    d.spanOnly && 'span',
+    d.focused && 'focused',
+    d.dim && 'dim',
+    d.error && 'failed',
+    d.playing && 'playing',
+    d.waiting && 'waiting',
+    !(d.showCode && d.code) && 'compact',
+  ]
     .filter(Boolean)
     .join(' ');
   return (
     <div className={cls} style={d.threads.length ? { borderColor: threadColor(d.threads[0]) } : undefined}>
-      <Handle type="target" position={Position.Top} />
+      <Handle type="target" position={d.dir === 'TB' ? Position.Top : Position.Left} />
       <div
         className="header"
         // Heat: vermillion (colour-blind safe) tint, stronger = more of the request's own time spent here.
@@ -83,19 +114,29 @@ function MethodBox({ data: d }: NodeProps<Box>) {
               {t + 1}
             </span>
           ))}
+        {d.error && (
+          <span className="fail" title={d.error}>
+            ✖
+          </span>
+        )}
         {d.warnings && (
           <span className="warn" title={d.warnings.join('\n')}>
             ⚠ {d.warnings.length}
           </span>
         )}
         {d.timing && <span className="timing">{d.timing}</span>}
+        {d.code && (
+          <button className="code-btn" onClick={d.onCode} title={d.showCode ? 'Hide code' : 'Show code (Enter)'}>
+            {'{}'}
+          </button>
+        )}
         {canExpand(d) && (
           <button onClick={d.onToggle} title={d.expanded ? 'Collapse' : 'Show calls'}>
             {d.expanded ? '−' : '+'}
           </button>
         )}
       </div>
-      {d.code && (
+      {d.showCode && d.code && (
         <pre className="code nowheel">
           {d.code.split('\n').map((text, i) => {
             const line = d.range.start + i;
@@ -115,12 +156,30 @@ function MethodBox({ data: d }: NodeProps<Box>) {
           })}
         </pre>
       )}
-      <Handle type="source" position={Position.Bottom} />
+      <Handle type="source" position={d.dir === 'TB' ? Position.Bottom : Position.Right} />
     </div>
   );
 }
 
-const nodeTypes = { method: MethodBox };
+function MoreBox({ data: d }: NodeProps<More>) {
+  return (
+    <div className="box more compact" onClick={d.onClick} title="Show all calls">
+      <Handle type="target" position={d.dir === 'TB' ? Position.Top : Position.Left} />
+      <div className="header">
+        <span className="name">
+          +{d.count} more<span className="detail"> {d.groups}</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+const nodeTypes = { method: MethodBox, more: MoreBox };
+const toggled = (s: Set<string>, id: string) => {
+  const next = new Set(s);
+  if (!next.delete(id)) next.add(id);
+  return next;
+};
 
 function Flow() {
   const [root, setRoot] = useState('');
@@ -133,14 +192,32 @@ function Flow() {
   const [bps, setBps] = useState(new Set<string>());
   const [showExternal, setShowExternal] = useState(false);
   const [showPipeline, setShowPipeline] = useState(false);
+  const [hideNoise, setHideNoise] = useState(true);
+  const [hide, setHide] = useState<string[]>([]);
+  const [opened, setOpened] = useState(new Set<string>()); // boxes showing their code
+  const [allCode, setAllCode] = useState(false);
+  const [showAll, setShowAll] = useState(new Set<string>()); // boxes whose "+N more" was clicked
+  const [focusMode, setFocusMode] = useState(false);
+  const [showTree, setShowTree] = useState(false);
+  const [dir, setDir] = useState<Dir>(() => (localStorage.getItem('flowlens.dir') as Dir) || 'TB');
   const [exporting, setExporting] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('flowlens.theme') as Theme) || 'auto');
   const [ai, setAi] = useState(true);
   const [query, setQuery] = useState('');
   const [focus, setFocus] = useState<string>();
+  const [target, setTarget] = useState<TestRequest>();
+  const [result, setResult] = useState<{ summary: string; response: string; ok: boolean }>();
+  const [running, setRunning] = useState(false);
+  const [showBody, setShowBody] = useState(false);
+  const [showResponse, setShowResponse] = useState(false);
+  const [timeline, setTimeline] = useState<Step[]>([]);
+  const [t, setT] = useState(0); // playback clock, ms into the request
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
   const [, rerender] = useState(0);
   const loaded = useRef(new Set<string>());
   const hit = useRef(0);
+  const pendingCenter = useRef<string | undefined>(undefined); // box to centre once it is laid out
   const flow = useReactFlow();
 
   // Re-render when the computer or the editor switches light/dark.
@@ -162,21 +239,34 @@ function Flow() {
   const themeClass = editorColors && scheme === editorScheme ? 'flowlens' : `flowlens fl-${scheme}`;
 
   useEffect(() => {
+    const reset = () => {
+      setOpened(new Set());
+      setShowAll(new Set());
+      setFocus(undefined);
+      setTarget(undefined);
+      setResult(undefined);
+      setPlaying(false);
+      setT(0);
+    };
     const onMessage = ({ data: m }: MessageEvent<ToWebview>) => {
       if (m.type === 'graph:init') {
+        reset();
         setRoot(m.node.id);
         setNodes({ [m.node.id]: m.node });
         setEdges({});
         setExpanded(new Set([m.node.id]));
         setPinned(new Set());
+        setTimeline([]);
         loaded.current = new Set([m.node.id]);
         vscode.postMessage({ type: 'node:expand', id: m.node.id });
       } else if (m.type === 'graph:load') {
+        reset();
         setRoot(m.flow.root);
         setNodes(Object.fromEntries(m.flow.nodes.map((n) => [n.id, n])));
         setEdges(Object.fromEntries(m.flow.edges.map((e) => [`${e.from}->${e.to}`, e])));
         setExpanded(new Set(m.flow.expanded));
         setPinned(new Set(m.flow.pinned));
+        setTimeline(m.flow.timeline ?? []);
         loaded.current = new Set(m.flow.expanded);
       } else if (m.type === 'graph:add') {
         setNodes((ns) => ({ ...ns, ...Object.fromEntries(m.nodes.map((n) => [n.id, n])) }));
@@ -190,6 +280,14 @@ function Flow() {
         setThreads([]);
       } else if (m.type === 'config') {
         setAi(m.ai);
+        setHide(m.hide ?? []);
+      } else if (m.type === 'run:target') {
+        setTarget(m.request);
+        setResult(undefined);
+      } else if (m.type === 'run:result') {
+        setResult(m);
+        setRunning(false);
+        if (m.ok) setPlaying(true); // play the new recording right away
       } else if (m.type === 'graph:refresh') {
         // Boxes whose method moved get a new id (uri#line): rename them everywhere.
         const to = new Map(m.moved.map((x) => [x.from, x.node.id]));
@@ -204,6 +302,9 @@ function Flow() {
         setRoot(id);
         setExpanded((s) => new Set([...s].map(id)));
         setPinned((s) => new Set([...s].map(id)));
+        setOpened((s) => new Set([...s].map(id)));
+        setShowAll((s) => new Set([...s].map(id)));
+        setTimeline((tl) => tl.map((s) => ({ ...s, id: id(s.id) })));
         setFocus((f) => f && id(f));
         loaded.current = new Set([...loaded.current].map(id));
       }
@@ -215,76 +316,138 @@ function Flow() {
 
   const toggle = (n: MethodNode) => {
     const open = !expanded.has(n.id);
-    setExpanded((s) => {
-      const next = new Set(s);
-      if (open) next.add(n.id);
-      else next.delete(n.id);
-      return next;
-    });
+    setExpanded((s) => toggled(s, n.id));
     if (open && (n.isInterface || !loaded.current.has(n.id))) {
       loaded.current.add(n.id);
       vscode.postMessage({ type: 'node:expand', id: n.id });
     }
   };
 
+  const frameIds = new Set(threads.flatMap((th) => th.frames.map((f) => f.id)));
+  const codeShown = (id: string) => allCode || opened.has(id) || frameIds.has(id);
+  const size = (id: string) => heightOf(nodes[id], codeShown(id));
+
   // Visible = reachable from root (or a debug frame / middleware head) through expanded nodes.
   const layout = useMemo(() => {
+    const noise = [...NOISE, ...hide.flatMap((p) => { try { return [new RegExp(p)]; } catch { return []; } })]; // prettier-ignore
+    const noisy = (n: MethodNode) => noise.some((r) => r.test(short(n.name)) || r.test(`${n.detail.split('.').pop()}.${short(n.name)}`));
     const allowed = (id: string) =>
-      !!nodes[id] && (showExternal || !nodes[id].external) && (showPipeline || !nodes[id].pipeline);
+      !!nodes[id] &&
+      (showExternal || !nodes[id].external) &&
+      (showPipeline || !nodes[id].pipeline) &&
+      (!hideNoise || id === root || pinned.has(id) || !noisy(nodes[id]));
     const isShown = (e: CallEdge) =>
       allowed(e.from) &&
       allowed(e.to) &&
       !(showPipeline && e.bypassPipeline) &&
       (expanded.has(e.from) || pinned.has(e.to) || (nodes[e.from]?.pipeline && !e.callSiteLines.length));
+    const out = new Map<string, CallEdge[]>();
+    for (const e of Object.values(edges)) (out.get(e.from) ?? out.set(e.from, []).get(e.from)!).push(e);
+    const kids = (id: string) => (out.get(id) ?? []).filter(isShown);
     const preRoots = showPipeline
       ? Object.values(nodes)
           .filter((n) => n.pipeline && !Object.values(edges).some((e) => e.to === n.id && allowed(e.from)))
           .map((n) => n.id)
       : [];
-    const visible = new Set([root, ...pinned, ...preRoots].filter(allowed));
-    const queue = [...visible];
+    const starts = [...new Set([root, ...pinned, ...preRoots])].filter(allowed);
+
+    // Call tree (sidebar): everything reachable, ignoring "+N more" and focus mode.
+    const tree: { id: string; depth: number; parent?: string }[] = [];
+    const seen = new Set<string>();
+    const walk = (id: string, depth: number, parent?: string) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      tree.push({ id, depth, parent });
+      for (const e of kids(id)) walk(e.to, depth + 1, id);
+    };
+    starts.forEach((id) => walk(id, 0));
+
+    // Diagram: at most LIMIT calls per box (slowest first when recorded, else in code order), the rest behind "+N more".
+    const hot = Object.values(nodes).some((n) => n.heat);
+    const rank = (e: CallEdge) => (hot ? -(nodes[e.to].heat ?? 0) : Math.min(Infinity, ...e.callSiteLines));
+    const parent: Record<string, string> = {};
+    const visible = new Set(starts);
+    let more: { id: string; parent: string; hidden: string[] }[] = [];
+    const queue = [...starts];
     while (queue.length) {
-      const id = queue.pop()!;
-      for (const e of Object.values(edges)) {
-        if (e.from === id && isShown(e) && !visible.has(e.to)) {
-          visible.add(e.to);
-          queue.push(e.to);
-        }
+      const id = queue.shift()!;
+      let shown = kids(id).map((e) => e.to);
+      if (shown.length > LIMIT && !showAll.has(id)) {
+        const sorted = kids(id).sort((a, b) => rank(a) - rank(b)).map((e) => e.to);
+        shown = sorted.filter((to, i) => i < LIMIT || pinned.has(to));
+        more.push({ id: `more:${id}`, parent: id, hidden: sorted.filter((to) => !shown.includes(to)) });
       }
+      for (const to of shown) {
+        if (visible.has(to)) continue;
+        visible.add(to);
+        parent[to] = id;
+        queue.push(to);
+      }
+    }
+    const chain: string[] = [];
+    for (let id = focus; id && visible.has(id); id = parent[id]) chain.unshift(id);
+    // Focus mode: only the path from the start to the selected box, plus its calls.
+    if (focusMode && focus && chain.length) {
+      const keep = new Set([...chain, ...kids(focus).map((e) => e.to)]);
+      for (const id of visible) if (!keep.has(id)) visible.delete(id);
+      more = more.filter((m) => m.parent === focus);
     }
     const shownEdges = Object.values(edges).filter((e) => visible.has(e.from) && visible.has(e.to) && isShown(e));
 
     const g = new dagre.graphlib.Graph();
-    g.setGraph({ rankdir: 'TB', nodesep: 40, ranksep: 70 });
+    g.setGraph({ rankdir: dir, nodesep: dir === 'TB' ? 40 : 20, ranksep: 70 });
     g.setDefaultEdgeLabel(() => ({}));
-    visible.forEach((id) => g.setNode(id, { width: WIDTH, height: heightOf(nodes[id]) }));
+    visible.forEach((id) => g.setNode(id, { width: WIDTH, height: size(id) }));
+    more.forEach((m) => g.setNode(m.id, { width: WIDTH, height: HEADER }));
     shownEdges.forEach((e) => g.setEdge(e.from, e.to));
+    more.forEach((m) => g.setEdge(m.parent, m.id));
     dagre.layout(g);
-    const pos: Record<string, { x: number; y: number }> = {};
-    visible.forEach((id) => {
-      const { x, y } = g.node(id);
-      pos[id] = { x: x - WIDTH / 2, y: y - heightOf(nodes[id]) / 2 };
-    });
-    return { pos, shownEdges };
-  }, [root, nodes, edges, expanded, pinned, showExternal, showPipeline]);
+    const at = (id: string, h: number) => ({ x: g.node(id).x - WIDTH / 2, y: g.node(id).y - h / 2 });
+    const pos = Object.fromEntries([...visible].map((id) => [id, at(id, size(id))]));
+    return { pos, shownEdges, more: more.map((m) => ({ ...m, ...at(m.id, HEADER) })), tree, chain };
+  }, [root, nodes, edges, expanded, pinned, showExternal, showPipeline, hideNoise, hide, showAll, focusMode, focus, dir, opened, allCode, threads]);
 
   // One path per thread: its frames plus interface nodes sitting between two of its frames.
   const shownThreads = allThreads ? threads : threads.slice(0, 1);
-  const paths = shownThreads.map((t) => {
-    const ids = new Set(t.frames.map((f) => f.id));
+  const paths = shownThreads.map((th) => {
+    const ids = new Set(th.frames.map((f) => f.id));
     for (const n of Object.values(nodes)) {
-      const between = (dir: 'in' | 'out') =>
-        layout.shownEdges.some((e) => (dir === 'in' ? e.to === n.id && ids.has(e.from) : e.from === n.id && ids.has(e.to)));
+      const between = (side: 'in' | 'out') =>
+        layout.shownEdges.some((e) => (side === 'in' ? e.to === n.id && ids.has(e.from) : e.from === n.id && ids.has(e.to)));
       if (n.isInterface && between('in') && between('out')) ids.add(n.id);
     }
     return ids;
   });
 
+  // Playback of the recorded run: 1× plays the whole request in about 5 seconds.
+  const total = Math.max(0, ...timeline.map((s) => s.end));
+  const playback = total > 0 && (playing || (t > 0 && t < total));
+  // Very short steps stay lit for a moment so they can be seen.
+  const steps = playback ? timeline.filter((s) => s.start <= t) : [];
+  const active = new Set(steps.filter((s) => t < Math.max(s.end, s.start + total * 0.04)).map((s) => s.id));
+  const started = new Set(steps.map((s) => s.id));
+  const inTimeline = new Set(timeline.map((s) => s.id));
+  const newest = steps.filter((s) => active.has(s.id)).at(-1)?.id;
+  useEffect(() => {
+    if (!playing || !total) return;
+    let last = performance.now();
+    let frame = requestAnimationFrame(function tick(now) {
+      const dt = now - last;
+      last = now;
+      setT((x) => Math.min(total, x + (dt * speed * total) / 5000));
+      frame = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [playing, speed, total]);
+  useEffect(() => {
+    if (playing && t >= total) setPlaying(false);
+  }, [t, playing, total]);
+
   const q = query.trim().toLowerCase();
   const matches = q ? Object.keys(layout.pos).filter((id) => `${nodes[id].name} ${nodes[id].detail} ${nodes[id].code}`.toLowerCase().includes(q)) : [];
   const center = (id: string) => {
     const p = layout.pos[id];
-    if (p) flow.setCenter(p.x + WIDTH / 2, p.y + heightOf(nodes[id]) / 2, { zoom: flow.getZoom(), duration: 300 });
+    if (p) flow.setCenter(p.x + WIDTH / 2, p.y + size(id) / 2, { zoom: flow.getZoom(), duration: 300 });
   };
   const goTo = (id: string | undefined) => {
     if (!id) return;
@@ -292,21 +455,37 @@ function Flow() {
     center(id);
   };
 
-  // Keyboard: arrows move between boxes, Enter opens the code, + / − expand / collapse.
   useEffect(() => {
+    if (playing && newest) center(newest);
+  }, [newest]);
+
+  useEffect(() => {
+    const id = pendingCenter.current;
+    if (id && layout.pos[id]) {
+      pendingCenter.current = undefined;
+      center(id);
+    }
+  }, [layout]);
+
+  // Keyboard: arrows follow the arrows of the diagram, Enter shows the code, + / − expand / collapse, Esc deselects.
+  useEffect(() => {
+    const [childKey, parentKey, prevKey, nextKey] =
+      dir === 'TB' ? ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'] : ['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'];
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).closest('input, textarea, button')) return;
+      if ((e.target as HTMLElement).closest('input, textarea, button, select')) return;
       const cur = focus && layout.pos[focus] ? focus : undefined;
-      const mid = (id: string) => layout.pos[id].y + heightOf(nodes[id]) / 2;
-      const byX = (a: string, b: string) => layout.pos[a].x - layout.pos[b].x;
+      const across = (id: string) => (dir === 'TB' ? layout.pos[id].y + size(id) / 2 : layout.pos[id].x);
+      const along = (a: string, b: string) => (dir === 'TB' ? layout.pos[a].x - layout.pos[b].x : layout.pos[a].y - layout.pos[b].y);
       if (!cur) {
         if (e.key.startsWith('Arrow') && layout.pos[root]) goTo(root);
-      } else if (e.key === 'ArrowDown') goTo(layout.shownEdges.filter((x) => x.from === cur).map((x) => x.to).sort(byX)[0]);
-      else if (e.key === 'ArrowUp') goTo(layout.shownEdges.find((x) => x.to === cur)?.from);
-      else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-        const row = Object.keys(layout.pos).filter((id) => Math.abs(mid(id) - mid(cur)) < 1).sort(byX);
-        goTo(row[row.indexOf(cur) + (e.key === 'ArrowLeft' ? -1 : 1)]);
-      } else if (e.key === 'Enter' && !nodes[cur].spanOnly) vscode.postMessage({ type: 'node:open', id: cur });
+        else return;
+      } else if (e.key === childKey) goTo(layout.shownEdges.filter((x) => x.from === cur).map((x) => x.to).sort(along)[0]);
+      else if (e.key === parentKey) goTo(layout.shownEdges.find((x) => x.to === cur)?.from);
+      else if (e.key === prevKey || e.key === nextKey) {
+        const row = Object.keys(layout.pos).filter((id) => Math.abs(across(id) - across(cur)) < 1).sort(along);
+        goTo(row[row.indexOf(cur) + (e.key === prevKey ? -1 : 1)]);
+      } else if (e.key === 'Enter' && nodes[cur].code) setOpened((s) => toggled(s, cur));
+      else if (e.key === 'Escape') setFocus(undefined);
       else if (canExpand(nodes[cur]) && ((e.key === '+' && !expanded.has(cur)) || (e.key === '-' && expanded.has(cur)))) toggle(nodes[cur]);
       else return;
       e.preventDefault();
@@ -315,49 +494,75 @@ function Flow() {
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const flowNodes: Box[] = Object.entries(layout.pos).map(([id, position]) => {
+  const flowNodes: (Box | More)[] = Object.entries(layout.pos).map(([id, position]): Box => {
     const n = nodes[id];
     const onThreads = paths.flatMap((p, i) => (p.has(id) ? [i] : []));
-    const t = onThreads[0] ?? -1;
-    const frame = shownThreads[t]?.frames.find((f) => f.id === id);
+    const th = onThreads[0] ?? -1;
+    const frame = shownThreads[th]?.frames.find((f) => f.id === id);
     return {
       id,
       type: 'method',
       position,
       width: WIDTH,
-      height: heightOf(n),
+      height: size(id),
       data: {
         ...n,
         expanded: expanded.has(id),
         bps,
         callSites: new Set(layout.shownEdges.filter((e) => e.from === id).flatMap((e) => e.callSiteLines)),
         frameLine: frame?.line,
-        topFrame: shownThreads[t]?.frames[0]?.id === id,
+        topFrame: shownThreads[th]?.frames[0]?.id === id,
         paused: threads[0]?.frames[0]?.id === id,
         threads: onThreads,
         focused: focus === id,
         dim: !!q && !matches.includes(id),
+        showCode: codeShown(id),
+        dir,
+        playing: active.has(id),
+        waiting: playback && inTimeline.has(id) && !started.has(id),
         onToggle: () => toggle(n),
+        onCode: () => setOpened((s) => toggled(s, id)),
       },
     };
   });
+  for (const m of layout.more) {
+    const groups = new Map<string, number>();
+    for (const id of m.hidden) {
+      const cls = nodes[id].detail.split('.').pop() || '?';
+      groups.set(cls, (groups.get(cls) ?? 0) + 1);
+    }
+    flowNodes.push({
+      id: m.id,
+      type: 'more',
+      position: { x: m.x, y: m.y },
+      width: WIDTH,
+      height: HEADER,
+      data: {
+        count: m.hidden.length,
+        groups: [...groups].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, n]) => `${c} (${n})`).join(' · '),
+        dir,
+        onClick: () => setShowAll((s) => new Set(s).add(m.parent)),
+      },
+    });
+  }
 
   const flowEdges: Edge[] = layout.shownEdges.map((e) => {
-    const t = paths.findIndex((p) => p.has(e.from) && p.has(e.to));
+    const th = paths.findIndex((p) => p.has(e.from) && p.has(e.to));
     return {
       id: `${e.from}->${e.to}`,
       source: e.from,
       target: e.to,
-      animated: t >= 0,
+      animated: th >= 0 || active.has(e.to),
       label: e.viaHttp ? 'http' : e.viaMessage ? 'message' : undefined,
       markerEnd: { type: MarkerType.ArrowClosed },
       style: {
         strokeDasharray: e.viaHttp || e.viaMessage ? '2 4' : e.viaInterface ? '6 4' : undefined,
-        stroke: t >= 0 ? threadColor(t) : undefined,
-        strokeWidth: t >= 0 ? 2.5 : 1.5,
+        stroke: th >= 0 ? threadColor(th) : undefined,
+        strokeWidth: th >= 0 || active.has(e.to) ? 2.5 : 1.5,
       },
     };
   });
+  for (const m of layout.more) flowEdges.push({ id: `${m.parent}->${m.id}`, source: m.parent, target: m.id, style: { strokeDasharray: '2 4' } });
 
   const snapshot = (visibleOnly: boolean): SavedFlow => ({
     root,
@@ -365,16 +570,17 @@ function Flow() {
     edges: visibleOnly ? layout.shownEdges : Object.values(edges),
     expanded: [...expanded],
     pinned: [...pinned],
+    timeline: timeline.length ? timeline : undefined,
   });
 
   const exportPng = async () => {
     setExporting(true); // render every node, not just the ones on screen
     await new Promise((r) => setTimeout(r, 100));
-    const ids = Object.keys(layout.pos);
-    const minX = Math.min(...ids.map((id) => layout.pos[id].x));
-    const minY = Math.min(...ids.map((id) => layout.pos[id].y));
-    const width = Math.max(...ids.map((id) => layout.pos[id].x + WIDTH)) - minX + 80;
-    const height = Math.max(...ids.map((id) => layout.pos[id].y + heightOf(nodes[id]))) - minY + 80;
+    const rects = [...Object.keys(layout.pos).map((id) => ({ ...layout.pos[id], h: size(id) })), ...layout.more.map((m) => ({ x: m.x, y: m.y, h: HEADER }))];
+    const minX = Math.min(...rects.map((r) => r.x));
+    const minY = Math.min(...rects.map((r) => r.y));
+    const width = Math.max(...rects.map((r) => r.x + WIDTH)) - minX + 80;
+    const height = Math.max(...rects.map((r) => r.y + r.h)) - minY + 80;
     try {
       const dataUrl = await toPng(document.querySelector<HTMLElement>('.react-flow__viewport')!, {
         width,
@@ -389,100 +595,275 @@ function Flow() {
     }
   };
 
+  // Readable first view: never zoom out so far that the names can't be read.
   useEffect(() => {
-    if (root) setTimeout(() => flow.fitView({ maxZoom: 1 }), 50);
-  }, [root]);
+    if (root) setTimeout(() => flow.fitView({ maxZoom: 1, minZoom: 0.5 }), 50);
+  }, [root, dir, focusMode && focus]);
 
   useEffect(() => {
     const top = threads[0]?.frames[0];
     if (top) center(top.id);
   }, [threads]);
 
+  const sel = focus ? nodes[focus] : undefined;
+  const hasBody = !!target && !['GET', 'DELETE'].includes(target.verb);
+
   return (
-    <div className={themeClass}>
-    <ReactFlow
-      nodes={flowNodes}
-      edges={flowEdges}
-      nodeTypes={nodeTypes}
-      nodesDraggable={false}
-      nodesConnectable={false}
-      onlyRenderVisibleElements={!exporting}
-      minZoom={0.1}
-      forceColorMode={scheme}
-      onNodeClick={(_, n) => setFocus(n.id)}
-    >
-      <Panel position="top-left" className="toolbar">
-        <input
-          className="search"
-          placeholder="Find…"
-          title="Search names and code of the boxes on screen. Enter = next match, Esc = clear. Arrow keys move between boxes."
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            hit.current = 0;
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && matches.length) goTo(matches[hit.current++ % matches.length]);
-            if (e.key === 'Escape') setQuery('');
-          }}
-        />
-        {q && <span>{matches.length}</span>}
-        <label>
-          <input type="checkbox" checked={showExternal} onChange={(e) => setShowExternal(e.target.checked)} /> External calls
-        </label>
-        <label title="Show middleware, filters and MediatR pipeline behaviors">
-          <input type="checkbox" checked={showPipeline} onChange={(e) => setShowPipeline(e.target.checked)} /> Pipeline
-        </label>
-        <button title="Save as .flowlens.json (commit it to share)" onClick={() => vscode.postMessage({ type: 'flow:save', flow: snapshot(false) })}>
-          Save
-        </button>
-        <button title="Copy as Mermaid (for PRs, issues, docs)" onClick={() => vscode.postMessage({ type: 'flow:mermaid', flow: snapshot(true) })}>
-          Mermaid
-        </button>
-        <button title="Export as PNG image" onClick={exportPng}>
-          PNG
-        </button>
-        {ai && (
-          <>
-            <button title="Ask AI to explain the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'explain', flow: snapshot(true) })}>
-              Explain
-            </button>
-            <button title="Ask AI a question about the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'ask', flow: snapshot(true) })}>
-              Ask…
-            </button>
-          </>
-        )}
-        <button
-          title={theme === 'auto' ? 'Theme: follows your editor (click to change)' : `Theme: ${theme} (click to change)`}
-          onClick={() => {
-            const next = THEMES[theme][1];
-            localStorage.setItem('flowlens.theme', next);
-            setTheme(next);
-          }}
-        >
-          {THEMES[theme][0]}
-        </button>
-      </Panel>
-      {threads.length > 1 && (
-        <Panel position="top-right" className="toolbar legend">
-          <label>
-            <input type="checkbox" checked={allThreads} onChange={(e) => setAllThreads(e.target.checked)} /> All threads ({threads.length})
-          </label>
-          {shownThreads.map((t, i) => (
-            <div key={t.id}>
-              <span className="swatch" style={{ background: threadColor(i) }}>
-                {i + 1}
-              </span>
-              {i === 0 ? '⏸ ' : ''}
-              {t.name}
-            </div>
-          ))}
-        </Panel>
+    <div className={`${themeClass} shell`}>
+      {showTree && (
+        <aside className="tree">
+          {layout.tree
+            .filter((r) => !q || `${nodes[r.id].name} ${nodes[r.id].detail}`.toLowerCase().includes(q))
+            .map((r) => {
+              const n = nodes[r.id];
+              return (
+                <div
+                  key={r.id}
+                  className={r.id === focus ? 'row on' : 'row'}
+                  style={{ paddingLeft: 6 + (q ? 0 : r.depth * 12) }}
+                  title={`${n.name} ${n.detail}`}
+                  onClick={() => {
+                    if (r.parent) setShowAll((s) => new Set(s).add(r.parent!));
+                    pendingCenter.current = r.id;
+                    setFocus(r.id);
+                  }}
+                >
+                  <span className="name">{short(n.name)}</span>
+                  {n.error && <span className="fail">✖</span>}
+                  {n.warnings && <span className="warn">⚠</span>}
+                  {n.timing && <span className="t">{n.timing}</span>}
+                </div>
+              );
+            })}
+        </aside>
       )}
-      <Background />
-      <Controls showInteractive={false} />
-      <MiniMap pannable zoomable />
-    </ReactFlow>
+      <div className="canvas">
+        <ReactFlow
+          nodes={flowNodes}
+          edges={flowEdges}
+          nodeTypes={nodeTypes}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          onlyRenderVisibleElements={!exporting}
+          minZoom={0.1}
+          forceColorMode={scheme}
+          onNodeClick={(_, n) => n.type === 'method' && setFocus(n.id)}
+          onPaneClick={() => setFocus(undefined)}
+        >
+          <Panel position="top-left" className="toolbar main">
+            <div className="row">
+              <input
+                className="search"
+                placeholder="Find…"
+                title="Search names and code of the boxes on screen (and the call tree). Enter = next match, Esc = clear. Arrow keys move between boxes."
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  hit.current = 0;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && matches.length) goTo(matches[hit.current++ % matches.length]);
+                  if (e.key === 'Escape') setQuery('');
+                }}
+              />
+              {q && <span>{matches.length}</span>}
+              <button className="primary" title="Pick an endpoint, call it on your running app and watch what happens" onClick={() => vscode.postMessage({ type: 'request:pick' })}>
+                ▶ Run…
+              </button>
+              <label title="List of every call, as a tree">
+                <input type="checkbox" checked={showTree} onChange={(e) => setShowTree(e.target.checked)} /> Tree
+              </label>
+              <label title="Show only the path to the selected box and its calls">
+                <input type="checkbox" checked={focusMode} onChange={(e) => setFocusMode(e.target.checked)} /> Focus
+              </label>
+              <label title="Show the code inside every box">
+                <input type="checkbox" checked={allCode} onChange={(e) => setAllCode(e.target.checked)} /> Code
+              </label>
+              <label title="Hide logging, mapping, guard and result-helper calls (add your own in the flowlens.hideCalls setting)">
+                <input type="checkbox" checked={hideNoise} onChange={(e) => setHideNoise(e.target.checked)} /> Hide noise
+              </label>
+              <label>
+                <input type="checkbox" checked={showExternal} onChange={(e) => setShowExternal(e.target.checked)} /> External calls
+              </label>
+              <label title="Show middleware, filters and MediatR pipeline behaviors">
+                <input type="checkbox" checked={showPipeline} onChange={(e) => setShowPipeline(e.target.checked)} /> Pipeline
+              </label>
+              <button
+                title="Switch between top-to-bottom and left-to-right"
+                onClick={() => {
+                  const next = dir === 'TB' ? 'LR' : 'TB';
+                  localStorage.setItem('flowlens.dir', next);
+                  setDir(next);
+                }}
+              >
+                {dir === 'TB' ? '↓ Down' : '→ Right'}
+              </button>
+              <button title="Save as .flowlens.json (commit it to share)" onClick={() => vscode.postMessage({ type: 'flow:save', flow: snapshot(false) })}>
+                Save
+              </button>
+              <button title="Copy as Mermaid (for PRs, issues, docs)" onClick={() => vscode.postMessage({ type: 'flow:mermaid', flow: snapshot(true) })}>
+                Mermaid
+              </button>
+              <button title="Export as PNG image" onClick={exportPng}>
+                PNG
+              </button>
+              {ai && (
+                <>
+                  <button title="Ask AI to explain the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'explain', flow: snapshot(true) })}>
+                    Explain
+                  </button>
+                  <button title="Ask AI a question about the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'ask', flow: snapshot(true) })}>
+                    Ask…
+                  </button>
+                </>
+              )}
+              <button
+                title={theme === 'auto' ? 'Theme: follows your editor (click to change)' : `Theme: ${theme} (click to change)`}
+                onClick={() => {
+                  const next = THEMES[theme][1];
+                  localStorage.setItem('flowlens.theme', next);
+                  setTheme(next);
+                }}
+              >
+                {THEMES[theme][0]}
+              </button>
+            </div>
+            {target && (
+              <div className="row">
+                <select value={target.verb} onChange={(e) => setTarget({ ...target, verb: e.target.value })}>
+                  {VERBS.map((v) => (
+                    <option key={v}>{v}</option>
+                  ))}
+                </select>
+                <input className="url" value={target.url} title="Only addresses on this machine (localhost)" onChange={(e) => setTarget({ ...target, url: e.target.value })} />
+                {hasBody && <button onClick={() => setShowBody(!showBody)}>Body</button>}
+                <select value={target.times} title="How many times (more = steadier averages)" onChange={(e) => setTarget({ ...target, times: Number(e.target.value) })}>
+                  {[1, 10, 50].map((n) => (
+                    <option key={n} value={n}>
+                      {n}×
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="primary"
+                  disabled={running}
+                  onClick={() => {
+                    setRunning(true);
+                    setResult(undefined);
+                    vscode.postMessage({ type: 'request:run', request: target });
+                  }}
+                >
+                  {running ? 'Running…' : '▶ Run'}
+                </button>
+                {result && <span className={result.ok ? 'ok' : 'bad'}>{result.summary}</span>}
+                {result?.response && <button onClick={() => setShowResponse(!showResponse)}>Response</button>}
+              </div>
+            )}
+            {hasBody && showBody && (
+              <textarea className="body nowheel" spellCheck={false} value={target.body} onChange={(e) => setTarget({ ...target, body: e.target.value })} />
+            )}
+            {result?.response && showResponse && <pre className="response nowheel">{result.response}</pre>}
+            {layout.chain.length > 1 && (
+              <div className="row crumbs">
+                {layout.chain.map((id, i) => (
+                  <span key={id}>
+                    {i > 0 && '› '}
+                    <button className="link" onClick={() => goTo(id)}>
+                      {short(nodes[id].name)}
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </Panel>
+          <Panel position="top-right" className="side">
+            {threads.length > 1 && (
+              <div className="toolbar legend">
+                <label>
+                  <input type="checkbox" checked={allThreads} onChange={(e) => setAllThreads(e.target.checked)} /> All threads ({threads.length})
+                </label>
+                {shownThreads.map((th, i) => (
+                  <div key={th.id}>
+                    <span className="swatch" style={{ background: threadColor(i) }}>
+                      {i + 1}
+                    </span>
+                    {i === 0 ? '⏸ ' : ''}
+                    {th.name}
+                  </div>
+                ))}
+              </div>
+            )}
+            {sel && (
+              <div className="toolbar details nowheel">
+                <div className="row">
+                  <b className="name">{sel.name}</b>
+                  <button title="Close" onClick={() => setFocus(undefined)}>
+                    ✕
+                  </button>
+                </div>
+                <div className="detail">{sel.detail}</div>
+                {sel.stats && (
+                  <div>
+                    {sel.stats.calls}× per request · avg {sel.stats.avg} ms · min {sel.stats.min} · max {sel.stats.max}
+                  </div>
+                )}
+                {!!sel.heat && <div>Own time: {Math.round(sel.heat * 100)}% of the slowest box</div>}
+                {sel.error && <div className="bad">✖ {sel.error}</div>}
+                {sel.warnings?.map((w) => (
+                  <div key={w}>⚠ {w}</div>
+                ))}
+                {sel.spanOnly ? (
+                  sel.code && <pre className="snippet">{sel.code}</pre>
+                ) : (
+                  <>
+                    <div className="detail">
+                      {decodeURIComponent(sel.uri.split('/').pop() ?? '')}:{sel.range.start + 1}
+                    </div>
+                    <div className="row">
+                      <button onClick={() => vscode.postMessage({ type: 'node:open', id: sel.id })}>Open code</button>
+                      {sel.code && <button onClick={() => setOpened((s) => toggled(s, sel.id))}>{codeShown(sel.id) ? 'Hide code' : 'Show code'}</button>}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </Panel>
+          {total > 0 && (
+            <Panel position="bottom-center" className="toolbar player">
+              <button title="Back to the start" onClick={() => (setT(0), setPlaying(false))}>
+                ⏮
+              </button>
+              <button
+                className="primary"
+                title="Replay the recorded request: boxes light up while they run"
+                onClick={() => {
+                  if (t >= total) setT(0);
+                  setPlaying(!playing);
+                }}
+              >
+                {playing ? '⏸' : '▶'}
+              </button>
+              <button title="Jump to the end" onClick={() => (setT(total), setPlaying(false))}>
+                ⏭
+              </button>
+              <select value={speed} title="Speed" onChange={(e) => setSpeed(Number(e.target.value))}>
+                {[0.5, 1, 2].map((s) => (
+                  <option key={s} value={s}>
+                    {s}×
+                  </option>
+                ))}
+              </select>
+              <input type="range" min={0} max={total} step={total / 500} value={t} onChange={(e) => (setPlaying(false), setT(Number(e.target.value)))} />
+              <span className="clock">
+                {t.toFixed(1)} / {total.toFixed(1)} ms
+              </span>
+            </Panel>
+          )}
+          <Background />
+          <Controls showInteractive={false} />
+          <MiniMap pannable zoomable />
+        </ReactFlow>
+      </div>
     </div>
   );
 }

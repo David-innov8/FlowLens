@@ -43,8 +43,8 @@ const joinRoute = (...parts: (string | undefined)[]) => {
   return /^([A-Z]+ )?\//.test(route) ? route : '/' + route;
 };
 
-export async function findEntryPoints(): Promise<EntryPoint[]> {
-  const files = await vscode.workspace.findFiles(
+export async function findEntryPoints(only?: vscode.Uri): Promise<EntryPoint[]> {
+  const files = only ? [only] : await vscode.workspace.findFiles(
     '**/*.{cs,go,ts,tsx,js,mjs,py,java,kt}',
     '{**/bin/**,**/obj/**,**/vendor/**,**/node_modules/**,**/dist/**,**/out/**,**/build/**,**/target/**,**/.venv/**,**/venv/**,**/*_test.go,**/*.test.*,**/*.spec.*,**/*.d.ts,**/*.min.js}',
   );

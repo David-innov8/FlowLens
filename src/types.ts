@@ -12,7 +12,13 @@ export type MethodNode = {
   timing?: string; // recorded runs: "×2 · 14.2 ms"
   heat?: number; // 0–1: share of the slowest box's own time (recorded runs)
   warnings?: string[]; // e.g. "same SQL ran 12× in one request"
+  error?: string; // recorded runs: "2 of 10 runs failed: Object reference not set…"
+  stats?: { calls: number; avg: number; min: number; max: number }; // recorded runs, ms per call
 };
+
+// Recorded run, for playback: when each box was busy (ms from the start of the request).
+export type Step = { id: string; start: number; end: number; error?: boolean };
+export type TestRequest = { label: string; verb: string; url: string; body: string; times: number };
 
 export type CallEdge = {
   from: string;
@@ -33,6 +39,7 @@ export type SavedFlow = {
   edges: CallEdge[];
   expanded: string[];
   pinned: string[];
+  timeline?: Step[];
 };
 
 export type ToWebview =
@@ -43,7 +50,9 @@ export type ToWebview =
   | { type: 'debug:stack'; threads: ThreadStack[] } // first = focused thread
   | { type: 'debug:clear' }
   | { type: 'graph:refresh'; moved: { from: string; node: MethodNode }[] } // code changed on disk
-  | { type: 'config'; ai: boolean };
+  | { type: 'config'; ai: boolean; hide?: string[] } // hide: extra call-name patterns for "Hide noise"
+  | { type: 'run:target'; request: TestRequest } // fills the Run bar
+  | { type: 'run:result'; summary: string; response: string; ok: boolean };
 
 export type ToExtension =
   | { type: 'ready' }
@@ -53,4 +62,6 @@ export type ToExtension =
   | { type: 'flow:save'; flow: SavedFlow }
   | { type: 'flow:mermaid'; flow: SavedFlow }
   | { type: 'flow:png'; dataUrl: string }
-  | { type: 'flow:ai'; mode: 'explain' | 'ask'; flow: SavedFlow };
+  | { type: 'flow:ai'; mode: 'explain' | 'ask'; flow: SavedFlow }
+  | { type: 'request:run'; request: TestRequest }
+  | { type: 'request:pick' }; // "▶ Run…" with nothing filled in yet

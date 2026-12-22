@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -148,6 +148,12 @@
           "type": "boolean",
           "default": true,
           "description": "Show \"▶ Flow\" above controller actions, handlers and hub methods."
+        },
+        "flowlens.hideCalls": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra calls to hide when \"Hide noise\" is on (regular expressions matched against the method name, e.g. \"^Validate\" or \"^AuditLog\\.\")."
         },
         "flowlens.checkForUpdates": {
           "type": "boolean",
