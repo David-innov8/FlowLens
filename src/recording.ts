@@ -38,6 +38,13 @@ async function spanMethod(s: Span, entries: () => Promise<EntryPoint[]>): Promis
   }
 }
 
+// "SELECT … FROM "Items" …" → "SELECT Items" (drivers name SQL spans after the database, e.g. "UNKNOWN" or "main").
+const sqlName = (sql: string) => {
+  const verb = sql.match(/^\s*(\w+)/)?.[1].toUpperCase();
+  const table = sql.match(/\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+[`"[]?([\w.]+)/i)?.[1];
+  return verb && (table ? `${verb} ${table}` : verb);
+};
+
 const outgoingHttp = (s: Span) => s.attrs['url.full'] !== undefined || (s.attrs['http.url'] !== undefined && s.attrs['http.route'] === undefined);
 
 /**
@@ -48,8 +55,14 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
   known.clear();
   let cached: Promise<EntryPoint[]> | undefined;
   const entries = () => (cached ??= findEntryPoints());
-  type Acc = { count: number; total: number; self: number; min: number; max: number; warn: Set<string>; failed: Set<number>; message: string };
+  // inCalls: time of the SQL/HTTP calls below a method that has no span of its own (found via the call stack).
+  type Acc = { count: number; total: number; self: number; inCalls: number; min: number; max: number; warn: Set<string>; failed: Set<number>; message: string };
   const nodes = new Map<string, MethodNode & Acc>();
+  const track = (node: MethodNode) => {
+    const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0, self: 0, inCalls: 0, min: Infinity, max: 0, warn: new Set<string>(), failed: new Set<number>(), message: '' };
+    nodes.set(node.id, entry);
+    return entry;
+  };
   const edges = new Map<string, CallEdge>();
   const roots: string[] = [];
   // Playback uses the typical run: the median by total duration.
@@ -72,7 +85,7 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
         ? { ...matched, detail: `${svc}${matched.detail}`.trim() }
         : {
             id: `span:${s.attrs['service.name'] ?? ''}:${s.name}:${sql}`, // one box per distinct query/call
-            name: s.name,
+            name: (sql && sqlName(sql)) || s.name,
             detail: `${svc}${s.attrs['db.system.name'] ?? s.attrs['db.system'] ?? s.attrs['server.address'] ?? (svc ? '' : s.attrs['service.name']) ?? ''}`.trim(),
             uri: '',
             range: { start: 0, end: 0 },
@@ -81,8 +94,7 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
             isInterface: false,
             spanOnly: true,
           };
-      const entry = nodes.get(node.id) ?? { ...node, count: 0, total: 0, self: 0, min: Infinity, max: 0, warn: new Set<string>(), failed: new Set<number>(), message: '' };
-      nodes.set(node.id, entry);
+      const entry = track(node);
       nodeOf.set(s.spanId, node.id);
       if (s.error) {
         entry.failed.add(run);
@@ -104,7 +116,23 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
       entry.max = Math.max(entry.max, s.end - s.start);
       perRun.set(node.id, (perRun.get(node.id) ?? 0) + 1);
       const crossSvc = !!(parentSpan && s.attrs['service.name'] && parentSpan.attrs['service.name'] !== s.attrs['service.name']);
-      if (parent) edges.set(`${parent}->${node.id}`, { from: parent, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
+      // The .NET hook sends the app's call stack with each SQL/HTTP call: add the methods between the parent span and the call.
+      let from = parent;
+      if (parent && s.attrs['flowlens.stack']) {
+        const chain: MethodNode[] = [];
+        for (const frame of String(s.attrs['flowlens.stack']).split('\n')) {
+          const at = frame.lastIndexOf(':');
+          const uri = await localFile(frame.slice(0, at));
+          const m = uri && (await methodAt(uri, Number(frame.slice(at + 1)) - 1));
+          if (m && m.id !== chain.at(-1)?.id && m.id !== node.id) chain.push(m);
+        }
+        for (const m of chain.slice(chain.findIndex((c) => c.id === parent) + 1)) {
+          track(m).inCalls += s.end - s.start;
+          edges.set(`${from}->${m.id}`, { from: from!, to: m.id, callSiteLines: [] });
+          from = m.id;
+        }
+      }
+      if (from) edges.set(`${from}->${node.id}`, { from, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
 
       // Outgoing HTTP calls from the same parent that ran strictly one after another.
       const siblings = spans.filter((c) => c.parentId === s.parentId && outgoingHttp(c)).sort((a, b) => a.start - b.start);
@@ -118,17 +146,20 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
   }
 
   const maxSelf = Math.max(1, ...[...nodes.values()].map((n) => n.self));
+  const callers = new Set([...edges.values()].map((e) => e.from));
   return {
     root: roots[0],
-    nodes: [...nodes.values()].map(({ count, total, self, min, max, warn, failed, message, ...n }) => {
-      const avg = total / runs.length / 1000;
+    nodes: [...nodes.values()].map(({ count, total, self, inCalls, min, max, warn, failed, message, ...n }) => {
+      const avg = (count ? total : inCalls) / runs.length / 1000;
       const times = +(count / runs.length).toFixed(1);
       const before = baseline?.get(n.name);
       const diff = before === undefined ? '' : ` (${avg >= before ? '+' : ''}${(avg - before).toFixed(1)})`;
       const round = (micros: number) => +(micros / 1000).toFixed(1);
+      // Own code time of a box with calls below it, e.g. password hashing in a login handler.
+      const own = count && callers.has(n.id) && self ? ` · ${round(self / runs.length)} ms in code` : '';
       return {
         ...n,
-        timing: `${times > 1 ? `×${times} · ` : ''}${avg.toFixed(1)} ms${diff}${runs.length > 1 ? ' avg' : ''}`,
+        timing: `${times > 1 ? `×${times} · ` : ''}${avg.toFixed(1)} ms${diff}${runs.length > 1 ? ' avg' : ''}${count ? own : ' in SQL/HTTP'}`,
         heat: self / maxSelf,
         warnings: warn.size ? [...warn] : undefined,
         error: failed.size ? `${runs.length > 1 ? `${failed.size} of ${runs.length} runs failed: ` : ''}${message}` : undefined,
@@ -140,6 +171,16 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
     pinned: roots.slice(1),
     timeline,
   };
+}
+
+/** FlowLens's .NET hook is built for .NET 8+; an app or SDK on an older runtime would fail to start with it. */
+export function hookBlocker(csprojs: string[], globalJson = '') {
+  const old = csprojs
+    .flatMap((text) => [...text.matchAll(/<TargetFrameworks?>([^<]+)</g)].flatMap((m) => m[1].split(';')))
+    .find((tfm) => /^\s*(netcoreapp|net[5-7]\.)/.test(tfm));
+  if (old) return `a project targets ${old.trim()}`;
+  const sdk = Number(globalJson.match(/"version"\s*:\s*"(\d+)\./)?.[1]);
+  if (sdk < 8) return `global.json pins .NET SDK ${sdk}`;
 }
 
 /** Average ms per box name, for comparing the next run against this one. */

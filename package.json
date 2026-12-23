@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -26,6 +26,9 @@
     "Visualization"
   ],
   "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/*.csproj"
+  ],
   "extensionKind": [
     "workspace"
   ],
@@ -105,7 +108,7 @@
           {
             "id": "record",
             "title": "Record a real request",
-            "description": "Start the receiver, add OpenTelemetry to your app, send a request, then open it.\n[Copy Setup](command:flowlens.copySetup)\n[Start Recording](command:flowlens.startRecording)",
+            "description": ".NET 8+: start your app in a new terminal (or debug it) and ▶ Run — FlowLens records it, no setup. Other languages or Docker: add OpenTelemetry, start the receiver, send a request, then open it.\n[Copy Setup](command:flowlens.copySetup)\n[Start Recording](command:flowlens.startRecording)",
             "media": { "markdown": "README.md" },
             "completionEvents": ["onCommand:flowlens.startRecording"]
           }
@@ -133,6 +136,11 @@
           "type": "string",
           "default": "127.0.0.1",
           "description": "Address for the OTLP receiver. Set to \"0.0.0.0\" so apps in other Docker containers can reach it."
+        },
+        "flowlens.recording.autoAttach": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record .NET 8+ apps started from the editor's terminals and debugger without any setup in the app (FlowLens sets DOTNET_STARTUP_HOOKS there). Restart the app in a new terminal after changing this."
         },
         "flowlens.recording.hideSecrets": {
           "type": "boolean",
@@ -165,10 +173,11 @@
   },
   "scripts": {
     "build": "node esbuild.mjs",
+    "build:agent": "dotnet build agents/dotnet -c Release -o dist/agent --nologo -v q",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "esbuild test/*.test.ts --bundle --platform=node --format=cjs --outdir=dist-test --alias:vscode=./test/vscode.ts --log-level=error && node --test dist-test/*.test.js",
-    "vscode:prepublish": "npm run build",
+    "vscode:prepublish": "npm run build && npm run build:agent",
     "package": "vsce package --no-dependencies",
     "release": "mkdir -p releases && vsce package --no-dependencies -o releases/flowlens.vsix",
     "publish:ovsx": "ovsx publish --no-dependencies"

@@ -1,9 +1,10 @@
+import { existsSync } from 'node:fs';
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
 import { log } from './log';
 import { isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
-import { dotnetSetup, goSetup, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
+import { dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
 import { isHttp, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
@@ -24,6 +25,8 @@ const toBar = (msg: ToWebview) => {
 };
 const config = () => vscode.workspace.getConfiguration('flowlens');
 const hidden = () => config().get<string[]>('hideCalls', []);
+let hookEnv: Record<string, string> | undefined; // set while .NET apps started in the editor are recorded
+const sendConfig = () => post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden(), attach: !!hookEnv });
 
 const sourceBreakpoints = () =>
   vscode.debug.breakpoints.filter((b): b is vscode.SourceBreakpoint => b instanceof vscode.SourceBreakpoint);
@@ -91,6 +94,53 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (!isRecording()) await vscode.commands.executeCommand('flowlens.startRecording');
     return isRecording();
   };
+  const listen = async (quiet: boolean) => {
+    const port = config().get('recording.port', 4318);
+    const host = config().get('recording.host', '127.0.0.1');
+    try {
+      await startRecording(port, host, config().get('recording.hideSecrets', true), (spans, error) => {
+        if (error) log.error(`bad OTLP payload: ${error}`);
+        else log.trace(`received ${spans} spans`);
+        updateStatus();
+      });
+    } catch (e) {
+      log.error(`can't listen on ${host}:${port}: ${e}`);
+      if (!quiet)
+        vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
+      return;
+    }
+    log.info(`recording on ${host}:${port}`);
+    updateStatus();
+    if (quiet) return;
+    // Auto-forwards the port when running over SSH, WSL or Dev Containers.
+    const forwarded = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
+    vscode.window
+      .showInformationMessage(`FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`, 'Copy setup for my app')
+      .then((choice) => choice && copySetup());
+  };
+  // .NET loads FlowLens's startup hook (dist/agent) into every app started from the editor's terminals and debugger: no app setup.
+  const hookDll = vscode.Uri.joinPath(ctx.extensionUri, 'dist', 'agent', 'FlowLens.StartupHook.dll').fsPath;
+  const autoAttach = async () => {
+    const env = ctx.environmentVariableCollection;
+    env.clear();
+    hookEnv = undefined;
+    if (!config().get('recording.autoAttach', true) || !existsSync(hookDll)) return sendConfig();
+    const projects = await vscode.workspace.findFiles('**/*.csproj', '**/{bin,obj,node_modules}/**', 500);
+    if (!projects.length) return sendConfig();
+    const read = async (u: vscode.Uri) => new TextDecoder().decode(await vscode.workspace.fs.readFile(u));
+    const [globalJson] = await vscode.workspace.findFiles('**/global.json', '**/node_modules/**', 1);
+    const blocker = hookBlocker(await Promise.all(projects.map(read)), globalJson && (await read(globalJson)));
+    if (blocker) {
+      log.info(`.NET apps are not recorded automatically: ${blocker} (needs .NET 8+). Use "FlowLens: Copy Recording Setup" instead.`);
+      return sendConfig();
+    }
+    hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${config().get('recording.port', 4318)}` };
+    for (const [k, v] of Object.entries(hookEnv)) env.replace(k, v);
+    env.description = 'FlowLens records .NET apps started here';
+    log.info('.NET apps started from the editor (terminal or debugger) are recorded');
+    if (!isRecording()) await listen(true);
+    sendConfig();
+  };
   ext = ctx;
   ui = {
     record,
@@ -129,15 +179,21 @@ export function activate(ctx: vscode.ExtensionContext) {
   };
 
   checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
+  autoAttach().catch((e) => log.warn(`auto-recording setup failed: ${e}`));
 
   ctx.subscriptions.push(
     log,
     status,
     { dispose: stopRecording },
     vscode.commands.registerCommand('flowlens.showLog', () => log.show()),
-    vscode.workspace.onDidChangeConfiguration(
-      (e) => e.affectsConfiguration('flowlens') && post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden() }),
-    ),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('flowlens.recording')) autoAttach().catch((err) => log.warn(`auto-recording setup failed: ${err}`));
+      else if (e.affectsConfiguration('flowlens')) sendConfig();
+    }),
+    vscode.debug.registerDebugConfigurationProvider('*', {
+      resolveDebugConfiguration: (_, c) =>
+        hookEnv && c.request === 'launch' && /coreclr|dotnet/.test(c.type) ? { ...c, env: { ...hookEnv, ...c.env } } : c,
+    }),
     // Saved file → refresh its boxes (code and line numbers) in the open diagram.
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
       const stale = [...known.values()].map((k) => k.node).filter((n) => n.uri === doc.uri.toString());
@@ -191,28 +247,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       );
       if (pick) await openEntry(pick.e);
     }),
-    vscode.commands.registerCommand('flowlens.startRecording', async () => {
-      const port = config().get('recording.port', 4318);
-      const host = config().get('recording.host', '127.0.0.1');
-      try {
-        await startRecording(port, host, config().get('recording.hideSecrets', true), (spans, error) => {
-          if (error) log.error(`bad OTLP payload: ${error}`);
-          else log.trace(`received ${spans} spans`);
-          updateStatus();
-        });
-      } catch (e) {
-        log.error(`can't listen on ${host}:${port}: ${e}`);
-        vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
-        return;
-      }
-      log.info(`recording on ${host}:${port}`);
-      // Auto-forwards the port when running over SSH, WSL or Dev Containers.
-      const forwarded = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
-      updateStatus();
-      vscode.window
-        .showInformationMessage(`FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`, 'Copy setup for my app')
-        .then((choice) => choice && copySetup());
-    }),
+    vscode.commands.registerCommand('flowlens.startRecording', () => listen(false)),
     // Pick an endpoint → its diagram opens with the Run bar filled in; edit and press ▶ Run there.
     vscode.commands.registerCommand('flowlens.sendRequest', async () => {
       const pick = await vscode.window.showQuickPick(
@@ -284,7 +319,7 @@ async function route(msg: ToExtension) {
     case 'ready':
       if (initial) post(initial);
       bar.forEach(post);
-      post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden() });
+      sendConfig();
       ui.token();
       sendBreakpoints();
       showStack(vscode.debug.activeStackItem);
@@ -339,6 +374,8 @@ async function route(msg: ToExtension) {
       return vscode.window.showInformationMessage('FlowLens: copied.');
     case 'setup:copy':
       return vscode.commands.executeCommand('flowlens.copySetup');
+    case 'terminal:new':
+      return vscode.commands.executeCommand('workbench.action.terminal.new');
   }
 }
 

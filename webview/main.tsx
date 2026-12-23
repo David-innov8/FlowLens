@@ -249,6 +249,7 @@ function Flow() {
   const [exporting, setExporting] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('flowlens.theme') as Theme) || 'auto');
   const [ai, setAi] = useState(true);
+  const [attach, setAttach] = useState(false);
   const [query, setQuery] = useState('');
   const [focus, setFocus] = useState<string>();
   const [target, setTarget] = useState<TestRequest>();
@@ -331,6 +332,7 @@ function Flow() {
       } else if (m.type === 'config') {
         setAi(m.ai);
         setHide(m.hide ?? []);
+        setAttach(!!m.attach);
       } else if (m.type === 'run:target') {
         setTarget(m.request);
         setResult(undefined);
@@ -904,8 +906,20 @@ function Flow() {
             {result?.needsToken && <div className="row bad">The app said “not allowed” (401/403), so this endpoint needs a token: paste one under 🔑, or ▶ Run your login endpoint first.</div>}
             {result?.sent && !result.recorded && (
               <div className="row hint">
-                No recording arrived, so no timings or animation yet — your app needs the recording setup (one time).
-                <button onClick={() => vscode.postMessage({ type: 'setup:copy' })}>Copy setup</button>
+                {attach ? (
+                  <>
+                    No recording arrived, so no timings yet. Restart your app in a new terminal (or start debugging) so FlowLens can watch it — no setup needed.
+                    <button onClick={() => vscode.postMessage({ type: 'terminal:new' })}>Open terminal</button>
+                    <button className="link" onClick={() => vscode.postMessage({ type: 'setup:copy' })}>
+                      Docker / other machine?
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    No recording arrived, so no timings or animation yet — your app needs the recording setup (one time).
+                    <button onClick={() => vscode.postMessage({ type: 'setup:copy' })}>Copy setup</button>
+                  </>
+                )}
               </div>
             )}
             {layout.chain.length > 1 && (

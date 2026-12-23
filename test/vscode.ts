@@ -10,12 +10,34 @@ export class Position {
   ) {}
 }
 export const SymbolKind = { Method: 5, Function: 11, Constructor: 8, Class: 4, Struct: 22, Field: 7, Property: 6, EnumMember: 21, Interface: 10 };
+
+/** Workspace files for tests: path → source text and its methods (0-based lines). */
+export const docs = new Map<string, { text: string; methods: { name: string; start: number; end: number }[] }>();
+const range = (start: number, end: number) => ({
+  start: new Position(start, 0),
+  end: new Position(end, 0),
+  contains: (r: { start: Position }) => start <= r.start.line && r.start.line <= end,
+});
+
 export const workspace = {
   findFiles: async (): Promise<unknown[]> => [],
   fs: { readFile: async (u: { fsPath: string }) => readFileSync(u.fsPath) },
   getConfiguration: () => ({ get: (_: string, fallback: unknown) => fallback }),
+  getWorkspaceFolder: (u: { path: string }) => (docs.has(u.path) ? {} : undefined),
+  openTextDocument: async (u: { path: string }) => ({ lineAt: (i: number) => ({ text: docs.get(u.path)?.text.split('\n')[i] ?? '' }) }),
 };
-export const commands = { executeCommand: async () => undefined };
+export const commands = {
+  executeCommand: async (cmd: string, u?: ReturnType<typeof uri>, pos?: Position) => {
+    const doc = u && docs.get(u.path);
+    if (!doc) return undefined;
+    if (cmd === 'vscode.executeDocumentSymbolProvider')
+      return doc.methods.map((m) => ({ name: m.name, kind: SymbolKind.Method, range: range(m.start, m.end), selectionRange: range(m.start, m.start), children: [] }));
+    if (cmd === 'vscode.prepareCallHierarchy') {
+      const m = doc.methods.find((x) => x.start === pos?.line);
+      return m && [{ name: m.name, detail: '', kind: SymbolKind.Method, uri: u, range: range(m.start, m.end), selectionRange: range(m.start, m.start) }];
+    }
+  },
+};
 const noop = () => {};
 export const ProgressLocation = { Notification: 15, Window: 10 };
 export const window = {

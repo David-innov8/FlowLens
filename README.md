@@ -6,7 +6,7 @@ See your app as a clickable diagram of methods (boxes) and calls (arrows), with 
 - **Breakpoints** — click a line number in a box; it stays in sync with the editor.
 - **Debugging** — the paused call path lights up, one colour per thread/goroutine.
 - **Entry Points** — `FlowLens: Show Entry Points` lists HTTP endpoints (ASP.NET, Go, Express, Flask/FastAPI, Spring), gRPC services and SignalR hub methods.
-- **Recording** — `FlowLens: Start Recording Requests` receives OpenTelemetry traces on `http://localhost:4318` and draws what a real request did, with timings.
+- **Recording** — draws what a real request did, with timings. .NET 8+ apps started from the editor are recorded with no setup; others send OpenTelemetry traces to `http://localhost:4318` (`FlowLens: Start Recording Requests`).
 - **Find slow spots** — `FlowLens: Send Test Request` calls an endpoint of your locally running app (1, 10 or 50×) and opens the recorded flow: red boxes = where the time goes, ⚠ = repeated SQL/HTTP (N+1) or HTTP calls that could run in parallel. Change code, then `Replay Last Test Request` shows `(+/− ms)` per box. Recorded traffic with several runs of one endpoint can be opened as an average too.
 - **Share** — save as `.flowlens.json`, copy as Mermaid, or export PNG.
 - **AI** — Explain / Ask about the flow on screen (uses the editor's language model, or copies the prompt). Turn off with `"flowlens.ai.enabled": false`.
@@ -37,9 +37,13 @@ Debugging in Cursor: Microsoft's C# debugger is licensed for VS Code only; use C
 
 ## Recording setup
 
-Send OTLP over HTTP to `http://localhost:4318`. Run `FlowLens: Copy Recording Setup` and pick your language:
+Without recording, ▶ Run still shows the response and the code diagram, but no per-box times, red boxes, ⚠ warnings or player: FlowLens can only time the whole request from outside. The Run bar then says *No recording arrived*.
 
-- **.NET** — paste into `Program.cs` (adds one span per MediatR handler and SQL spans).
+**.NET 8+ — nothing to set up.** Start (or restart) your app in a **new** terminal of the editor, or with the debugger. FlowLens puts `DOTNET_STARTUP_HOOKS` in the editor's terminals and .NET debug sessions; .NET then loads FlowLens's small recorder (`dist/agent`, no NuGet packages) before your app starts. It records requests (route, status, errors), SQL (Npgsql, and EF Core for other databases), outgoing HTTP and your own `ActivitySource`s, plus which of your methods led to each SQL/HTTP call — those methods become boxes showing their time in SQL/HTTP, and the request box shows its own time "in code". Terminals opened before FlowLens started need a restart (the editor marks them). Turn off with `"flowlens.recording.autoAttach": false`. Not used when a project targets .NET 7 or older (see `FlowLens: Show Log`).
+
+Apps in Docker, on another machine or in other languages send OTLP over HTTP to `http://localhost:4318`. Run `FlowLens: Copy Recording Setup` and pick your language:
+
+- **.NET** — paste into `Program.cs` (adds one span per MediatR handler and SQL spans). Postgres: `Npgsql.OpenTelemetry` + `.AddNpgsql()` instead of the EF Core line.
 - **Go** — `setupFlowLens` + `otelhttp` wrappers; `flowSpan(ctx)` gives a box per function.
 - **Node.js** — no code changes: start the app with `--require @opentelemetry/auto-instrumentations-node/register`.
 

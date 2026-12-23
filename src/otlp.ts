@@ -203,8 +203,15 @@ export function startRecording(port: number, host: string, hideSecrets: boolean,
           if (req.url?.startsWith('/v1/traces')) {
             const spans = json ? decodeJson(body.toString()) : decodeProtobuf(body);
             for (const s of spans) {
+              const span = hideSecrets ? redact(s) : s;
               if (!traces.has(s.traceId)) traces.set(s.traceId, []);
-              traces.get(s.traceId)!.push(hideSecrets ? redact(s) : s);
+              const list = traces.get(s.traceId)!;
+              // Same span from FlowLens's .NET hook and the app's own OpenTelemetry setup: keep one, with both attribute sets.
+              const same = list.find((x) => x.spanId === s.spanId);
+              if (same) {
+                Object.assign(same.attrs, span.attrs);
+                same.error ??= span.error;
+              } else list.push(span);
             }
             evict();
             onChange(spans.length);

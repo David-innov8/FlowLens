@@ -197,6 +197,39 @@ Open tickets:
 - No recording → still shows the response, plus a "Copy setup" hint instead of a warning popup.
 - `test/request.test.ts`: fake app (login + protected endpoint + self-recording) drives `run()`: 401 → needsToken; login → token saved; next call sends it; results saved per endpoint; token never shown whole.
 
+## Post-MVP 8 — Zero-config recording (.NET first)
+
+Goal: install the update, restart the app in a new terminal, ▶ Run → timings. No packages, no `Program.cs` edits.
+
+How: .NET loads any DLL named in `DOTNET_STARTUP_HOOKS` before the app's `Main`. FlowLens ships that DLL and puts the variable into the editor's terminals and debug sessions. The app never knows.
+
+1. **Hook DLL** — `agents/dotnet/StartupHook.cs` (class `StartupHook`, `static void Initialize()`), framework-only, no NuGet packages, target `net8.0`. Built by `npm run build:agent` → `dist/agent` (part of `vscode:prepublish`; CI installs .NET 8), shipped inside the `.vsix` (~18 kB).
+   - `ActivityListener` on `Microsoft.AspNetCore`, `System.Net.Http`, `Npgsql` (+ any source named in `FLOWLENS_SOURCES`).
+   - `DiagnosticListener` for what has no `ActivitySource` on older runtimes: ASP.NET Core request/route/MVC action, `HttpHandlerDiagnosticListener`, EF Core `CommandExecuted` (covers SQL Server, SQLite, MySQL).
+   - On each SQL/HTTP span: `new StackTrace(true)` → first frames in app code → `code.filepath` / `code.lineno` / `code.function` + the frame chain. That fills the controller → handler → repository boxes without MediatR spans (closes the open ticket "fill handler/service boxes from code").
+   - Batch every 500 ms → OTLP **JSON** `POST` to `FLOWLENS_ENDPOINT` (receiver already decodes JSON). Fails silently; never throws into the app.
+   - Only active when the process is an ASP.NET Core app (skip `dotnet` CLI, MSBuild, language server — they inherit the variable too).
+2. **Terminals** — `ctx.environmentVariableCollection` sets `DOTNET_STARTUP_HOOKS` + `FLOWLENS_ENDPOINT` when the workspace has a `.csproj` targeting `net8.0`+ (older runtime → no hook, keep Copy Setup). Description: "FlowLens recording". Old terminals get the editor's "relaunch" marker.
+3. **Debugging** — `registerDebugConfigurationProvider('*')` → `resolveDebugConfiguration` adds the same `env` for `coreclr` / `dotnet` sessions.
+4. **Receiver** — start it automatically on activation when step 2 applies (not only on ▶ Run). Drop spans whose `traceId + spanId` was already stored (app that also has its own OTel setup sends each span twice).
+5. **Run bar** — "No recording arrived" becomes "Restart your app in a new terminal so FlowLens can watch it" + `Open terminal` button. `Copy setup` moves to a small "Docker / other machine" link.
+6. **Setting** — `flowlens.recording.autoAttach` (default `true`) removes the variable from terminals and debug sessions.
+7. **Tests** — sample `samples/dotnet-bank` with no OTel code: `dotnet run` in an injected terminal → `POST /api/Transfers` → spans with `code.*` arrive; MSBuild/`dotnet build` unaffected; hook missing / wrong runtime → app still starts.
+
+Safety: the variable only exists in the editor's terminals and debug sessions, never in Docker images, CI or servers. Data goes to `127.0.0.1` only; redaction stays in the receiver.
+
+Not covered: per-method own time for methods that do no SQL/HTTP (shown as "time in code" on the closest box). Apps in Docker or on another machine keep the Copy Setup path.
+
+Status: implemented as planned, with these differences:
+- The hook listens to **every** `ActivitySource` except `Experimental.*` (so the app's own sources show up too; `FLOWLENS_SOURCES` dropped). Spans go out over a raw socket, so sending never records itself.
+- SQL boxes are named from the SQL (`SELECT Accounts`), not the driver's span name (`UNKNOWN`, `main`).
+- Boxes from the call stack show `X ms in SQL/HTTP`; boxes with calls below them add `· X ms in code`.
+- Duplicate spans are merged by `traceId + spanId` (attributes of both kept).
+- Verified (macOS, outside VS Code): .NET 8 app via `dotnet run` with the hook — request route/status/errors, Npgsql (Postgres 16), EF Core SQLite, outgoing HttpClient, stacks, the app's `traceparent`; `dotnet-bank` (.NET 10) with all OTel packages removed; FlowLens's `decodeJson`/`redact`/`isRequest` on the real payload; `dotnet build`/`run` unaffected. `npm test`: stack → method chain, SQL names, "in code", .NET version guard, duplicate merge.
+- Not verified yet: inside a real VS Code/Cursor window (terminal variable, debug provider, Run bar hint), Windows, .NET 9 HttpClient tags.
+
+Later, same pattern per language: Java `JAVA_TOOL_OPTIONS=-javaagent:` (OTel agent jar, downloaded once), Node `NODE_OPTIONS=--require` (bundled register script), Python `opentelemetry-instrument` in the venv, Go `GOFLAGS=-overlay` injecting a setup file at build time.
+
 ## Known MVP Limits
 
 - Debug-stack highlights of a moved box return on the next pause.

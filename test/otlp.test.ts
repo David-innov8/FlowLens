@@ -139,3 +139,24 @@ test('receiver: health checks cannot push out real requests', async () => {
   }
   assert.equal(traces.size, 0, 'stopping forgets the recording');
 });
+
+test('receiver: the same span from the .NET hook and the app\'s own exporter is kept once, with both attribute sets', async () => {
+  const port = 44000 + Math.floor(Math.random() * 1000);
+  await startRecording(port, '127.0.0.1', true, () => {});
+  const send = (key: string, value: string) =>
+    fetch(`http://127.0.0.1:${port}/v1/traces`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        resourceSpans: [{ scopeSpans: [{ spans: [{ traceId: 't', spanId: 's', name: 'POST', startTimeUnixNano: '0', endTimeUnixNano: '0', attributes: [{ key, value: { stringValue: value } }] }] }] }],
+      }),
+    });
+  try {
+    await send('flowlens.stack', '/app/Repo.cs:12');
+    await send('http.route', 'api/pay');
+    assert.equal(traces.get('t')!.length, 1);
+    assert.deepEqual(traces.get('t')![0].attrs, { 'flowlens.stack': '/app/Repo.cs:12', 'http.route': 'api/pay' });
+  } finally {
+    stopRecording();
+  }
+});

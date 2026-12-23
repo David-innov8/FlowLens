@@ -60,7 +60,7 @@ export type ToWebview =
   | { type: 'debug:stack'; threads: ThreadStack[] } // first = focused thread
   | { type: 'debug:clear' }
   | { type: 'graph:refresh'; moved: { from: string; node: MethodNode }[] } // code changed on disk
-  | { type: 'config'; ai: boolean; hide?: string[] } // hide: extra call-name patterns for "Hide noise"
+  | { type: 'config'; ai: boolean; hide?: string[]; attach?: boolean } // hide: extra "Hide noise" patterns; attach: .NET apps started in the editor are recorded
   | { type: 'run:target'; request: TestRequest } // fills the Run bar
   | ({ type: 'run:result' } & RunResult)
   | ({ type: 'token:state' } & TokenState);
@@ -79,4 +79,5 @@ export type ToExtension =
   | { type: 'token:set'; token: string } // "" = clear
   | { type: 'token:reveal' }
   | { type: 'copy'; text: string }
-  | { type: 'setup:copy' };
+  | { type: 'setup:copy' }
+  | { type: 'terminal:new' };
