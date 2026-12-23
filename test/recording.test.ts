@@ -61,6 +61,28 @@ test('recorded runs: the call stack sent with a SQL span adds the methods betwee
   assert.equal(flow.nodes.find((n) => n.name === 'Pay')!.timing, '10.0 ms · 6 ms in code');
 });
 
+test('recorded runs: different queries one after another warn on the method that makes them; slow-everywhere SQL means a far-away database', async () => {
+  docs.set('/app/login.go', { text: 'func Login() {\n  svc.Check()\n}', methods: [{ name: 'Login', start: 0, end: 2 }] });
+  docs.set('/app/check.go', {
+    text: 'func Check() {\n  a.Promoters()\n  b.Teams()\n}\nfunc Promoters() {\n  db.Query()\n}\nfunc Teams() {\n  db.Query()\n}',
+    methods: [{ name: 'Check', start: 0, end: 3 }, { name: 'Promoters', start: 4, end: 6 }, { name: 'Teams', start: 7, end: 9 }],
+  });
+  const s = (spanId: string, start: number, end: number, sql: string, stack: string): Span => ({
+    traceId: 't', spanId, parentId: 'req', name: 'twists', start, end, attrs: { 'db.query.text': sql, 'flowlens.stack': stack },
+  });
+  const flow = await traceFlow([
+    [
+      { traceId: 't', spanId: 'req', parentId: '', name: 'POST /login', start: 0, end: 2_000_000, attrs: { 'code.filepath': '/app/login.go', 'code.lineno': 1 } },
+      s('q1', 10_000, 735_000, 'SELECT * FROM promoters', '/app/login.go:2\n/app/check.go:2\n/app/check.go:6'),
+      s('q2', 740_000, 1_190_000, 'SELECT * FROM teams', '/app/login.go:2\n/app/check.go:3\n/app/check.go:9'),
+    ],
+  ]);
+  const box = (name: string) => flow.nodes.find((n) => n.name === name)!;
+  assert.match(box('Check').warnings![0], /^2 SQL queries ran one after another \(SELECT promoters, SELECT teams\) — could they be one query.*IDbContextFactory/);
+  assert.equal(box('Promoters').warnings, undefined);
+  assert.match(box('Login').warnings![0], /fastest SQL query took 450 ms — the database looks far away/);
+});
+
 test('.NET hook only for .NET 8+ apps and SDKs', () => {
   assert.equal(hookBlocker(['<TargetFramework>net9.0</TargetFramework>', '<TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>']), undefined);
   assert.equal(hookBlocker(['<TargetFramework>net48</TargetFramework>']), undefined); // .NET Framework ignores the hook

@@ -45,6 +45,7 @@ const sqlName = (sql: string) => {
   return verb && (table ? `${verb} ${table}` : verb);
 };
 
+const isSql = (s: Span) => !!(s.attrs['db.query.text'] ?? s.attrs['db.statement']);
 const outgoingHttp = (s: Span) => s.attrs['url.full'] !== undefined || (s.attrs['http.url'] !== undefined && s.attrs['http.route'] === undefined);
 
 /**
@@ -69,12 +70,14 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
   const span = (spans: Span[]) => Math.max(...spans.map((s) => s.end)) - Math.min(...spans.map((s) => s.start));
   const median = runs.indexOf([...runs].sort((a, b) => span(a) - span(b))[Math.floor(runs.length / 2)]);
   const timeline: Step[] = [];
+  let sqlMin = Infinity; // fastest SQL query, µs
 
   for (const [run, spans] of runs.entries()) {
     const t0 = Math.min(...spans.map((s) => s.start));
     const byId = new Map(spans.map((s) => [s.spanId, s]));
     const services = new Set(spans.map((s) => s.attrs['service.name']).filter(Boolean));
     const nodeOf = new Map<string, string>(); // spanId → node id
+    const pathOf = new Map<string, string[]>(); // spanId → node ids from its parent span down to the method that made the call
     const perRun = new Map<string, number>(); // node id → spans in this run
 
     for (const s of [...spans].sort((a, b) => a.start - b.start)) {
@@ -118,6 +121,8 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
       const crossSvc = !!(parentSpan && s.attrs['service.name'] && parentSpan.attrs['service.name'] !== s.attrs['service.name']);
       // The .NET hook sends the app's call stack with each SQL/HTTP call: add the methods between the parent span and the call.
       let from = parent;
+      if (sql) sqlMin = Math.min(sqlMin, s.end - s.start);
+      pathOf.set(s.spanId, parent ? [parent] : []);
       if (parent && s.attrs['flowlens.stack']) {
         const chain: MethodNode[] = [];
         for (const frame of String(s.attrs['flowlens.stack']).split('\n')) {
@@ -130,14 +135,28 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
           track(m).inCalls += s.end - s.start;
           edges.set(`${from}->${m.id}`, { from: from!, to: m.id, callSiteLines: [] });
           from = m.id;
+          pathOf.get(s.spanId)!.push(m.id);
         }
       }
       if (from) edges.set(`${from}->${node.id}`, { from, to: node.id, callSiteLines: [], viaHttp: crossSvc || undefined });
-
-      // Outgoing HTTP calls from the same parent that ran strictly one after another.
-      const siblings = spans.filter((c) => c.parentId === s.parentId && outgoingHttp(c)).sort((a, b) => a.start - b.start);
-      if (parent && siblings.length > 1 && siblings[0] === s && siblings.every((c, i) => i === 0 || c.start >= siblings[i - 1].end))
-        nodes.get(parent)!.warn.add(`${siblings.length} outgoing HTTP calls ran one after another — could they run in parallel?`);
+    }
+    // Different SQL queries / HTTP calls from one parent that ran strictly one after another: warn on the deepest method they share.
+    for (const kind of ['SQL queries', 'outgoing HTTP calls']) {
+      const calls = spans.filter((c) => (kind === 'SQL queries' ? isSql(c) : outgoingHttp(c)) && pathOf.get(c.spanId)?.length);
+      for (const parentId of new Set(calls.map((c) => c.parentId))) {
+        const seq = calls.filter((c) => c.parentId === parentId).sort((a, b) => a.start - b.start);
+        const names = [...new Set(seq.map((c) => nodes.get(nodeOf.get(c.spanId)!)!.name))];
+        if (new Set(seq.map((c) => nodeOf.get(c.spanId))).size < 2 || !seq.every((c, i) => i === 0 || c.start >= seq[i - 1].end)) continue;
+        const paths = seq.map((c) => pathOf.get(c.spanId)!);
+        let i = 0;
+        while (i < paths[0].length && paths.every((p) => p[i] === paths[0][i])) i++;
+        nodes.get(paths[0][i - 1])!.warn.add(
+          `${seq.length} ${kind} ran one after another (${names.join(', ')}) — ` +
+            (kind === 'SQL queries'
+              ? 'could they be one query, or run at the same time? (EF Core: one DbContext runs one query at a time — combine them, or use IDbContextFactory for parallel queries.)'
+              : 'could they run in parallel?'),
+        );
+      }
     }
     for (const [id, n] of perRun) {
       const node = nodes.get(id)!;
@@ -145,6 +164,11 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
     }
   }
 
+  // A nearby database answers simple queries in a few ms; when even the fastest takes 30+ ms, it is mostly network.
+  if (roots[0] && sqlMin >= 30_000 && sqlMin !== Infinity)
+    nodes.get(roots[0])!.warn.add(
+      `Even the fastest SQL query took ${Math.round(sqlMin / 1000)} ms — the database looks far away (other machine, VPN or SSH tunnel). These times are mostly network and may be much lower in production; fewer round trips help most.`,
+    );
   const maxSelf = Math.max(1, ...[...nodes.values()].map((n) => n.self));
   const callers = new Set([...edges.values()].map((e) => e.from));
   return {

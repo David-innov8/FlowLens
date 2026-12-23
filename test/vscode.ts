@@ -19,10 +19,12 @@ const range = (start: number, end: number) => ({
   contains: (r: { start: Position }) => start <= r.start.line && r.start.line <= end,
 });
 
+export const settings = new Map<string, unknown>(); // "flowlens.*" settings without the prefix
 export const workspace = {
   findFiles: async (): Promise<unknown[]> => [],
   fs: { readFile: async (u: { fsPath: string }) => readFileSync(u.fsPath) },
-  getConfiguration: () => ({ get: (_: string, fallback: unknown) => fallback }),
+  getConfiguration: () => ({ get: (k: string, fallback: unknown) => settings.get(k) ?? fallback }),
+  asRelativePath: (u: { path: string }) => u.path.replace(/^\/app\//, ''),
   getWorkspaceFolder: (u: { path: string }) => (docs.has(u.path) ? {} : undefined),
   openTextDocument: async (u: { path: string }) => ({ lineAt: (i: number) => ({ text: docs.get(u.path)?.text.split('\n')[i] ?? '' }) }),
 };

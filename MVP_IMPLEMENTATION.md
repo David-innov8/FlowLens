@@ -230,6 +230,58 @@ Status: implemented as planned, with these differences:
 
 Later, same pattern per language: Java `JAVA_TOOL_OPTIONS=-javaagent:` (OTel agent jar, downloaded once), Node `NODE_OPTIONS=--require` (bundled register script), Python `opentelemetry-instrument` in the venv, Go `GOFLAGS=-overlay` injecting a setup file at build time.
 
+## Post-MVP 9 — Safe saved requests + agent access
+
+### A. Security — what is done
+
+Before: `workspaceState` (`state.vscdb`, an SQLite file in the editor's workspace storage, e.g. `~/Library/Application Support/Cursor/User/workspaceStorage/<id>/`) held each endpoint's last request body and response **in plain text** (login password, `accessToken`/`refreshToken`).
+
+- **Everything is still kept** (bodies with passwords, responses with tokens, URLs) — re-running never asks again.
+- **Encrypted on disk** — AES-256-GCM (Node `crypto`, `src/request.ts`). A random 256-bit key is created once and kept in the OS keychain (secret storage, `flowlens.key`), never in a file. Saved data = one base64 blob (iv 12 B + auth tag 16 B + ciphertext), new iv on every save. Plain text exists only in memory while the editor runs.
+- **Tamper / lost key** → the blob fails to decrypt, saved requests are dropped and logged, never a crash or trusted.
+- **Old plain-text data** (≤ 0.3.3) is encrypted on first load; the plain copy is overwritten.
+- **Auto-delete after 24 h** — each saved request has `savedAt`; older than `flowlens.keepRequestsHours` (default 24) is deleted on start and every hour. The 🔑 token (keychain, `{ token, savedAt }`) follows the same rule.
+- **`FlowLens: Forget All Saved Data`** — deletes saved requests, answers, base URL and token now.
+- **Checked** — saved flows (`.flowlens.json`), Mermaid and AI prompts contain only boxes and arrows: no response body, no token (the Response box is not part of a flow).
+- **Tests** (`test/request.test.ts`) — stored value holds no readable body/token/endpoint; decrypt round trip; one changed byte → dropped; 25 h later → request and token gone; plain-text migration.
+
+Protects copies of the editor's files (backups, stolen disk, synced folders). Not malware running as the user — it can ask the keychain the same way FlowLens does.
+
+### B. Agents read recordings (MCP) — what is done
+
+1. **New findings** (`traceFlow`, shown as ⚠ in the diagram too):
+   - **Different SQL queries one after another** (same for outgoing HTTP) → ⚠ on the deepest method that makes all of them, e.g. "2 SQL queries ran one after another (SELECT promoters, SELECT teams) — could they be one query, or run at the same time? (EF Core: one DbContext runs one query at a time — combine them, or use IDbContextFactory…)". The same query repeated stays the N+1 warning.
+   - **Far-away database** — when even the fastest query takes 30+ ms → ⚠ on the request: "the database looks far away (VPN / SSH tunnel)… times are mostly network".
+2. **MCP server inside the extension** (`src/mcp.ts`, no extra packages): Streamable HTTP, JSON answers, `http://127.0.0.1:4319/mcp` (`flowlens.mcp.port`). Listens on 127.0.0.1 only and needs `Authorization: Bearer <secret>` (random 32 bytes in the keychain) — other programs and web pages get 401. Starts with the editor, reads recordings from memory.
+   - Cursor: registered automatically (`vscode.cursor.mcp.registerServer`). VS Code: `mcpServerDefinitionProviders` + `vscode.lm.registerMcpServerDefinitionProvider`.
+   - Claude Code: `FlowLens: Set Up Claude Code` runs `claude mcp add --transport http --scope local flowlens <url> --header "Authorization: Bearer …"` in the workspace folder (stored in `~/.claude.json`, nothing written into the repo; re-run replaces the old entry). No `claude` command → error message pointing to Copy MCP Config.
+   - Other agents: `FlowLens: Copy MCP Config` → `.mcp.json` entry with the secret (don't commit it).
+   - Off when `flowlens.ai.enabled` is false (server stopped, unregistered).
+3. **Tools (read-only)**
+   - `flowlens_list_runs` — recorded endpoints: runs, avg and slowest ms, failures.
+   - `flowlens_get_findings(endpoint)` — slowest boxes (own time) with file:line and SQL, warnings, errors, call tree.
+   - `flowlens_get_box(endpoint, box)` — one box: time per call (avg/min/max), warnings, error, file:line, code.
+4. **Tests** (`test/mcp.test.ts`) — wrong secret → 401; initialize / notification / tools list; findings and box text; SQL value and `authorization` attribute absent even with `hideSecrets` off; AI off → no server. Checked with the official MCP Inspector client (`tools/list`, `tools/call`).
+
+**What agents CAN see**
+
+- Recorded endpoints (`POST /api/auth/login`), number of runs, times (avg/min/max, "in SQL/HTTP", "in code").
+- Warnings (N+1, one after another, far-away DB) and error messages from failed spans (as the app wrote them).
+- Method names, file:line and method source code (the agent can read the repo anyway).
+- SQL text with values replaced by `?`; outgoing URLs with query values hidden.
+
+**What agents CANNOT see**
+
+- The 🔑 token, passwords, request bodies, response bodies, response headers — they live only in the Run bar's encrypted store, which the MCP server never reads.
+- Span attributes named like password, token, authorization, cookie, secret — always `[redacted]` in MCP answers, even when `flowlens.recording.hideSecrets` is off.
+- SQL parameter values, emails/long numbers in URLs.
+- Anything when `flowlens.ai.enabled` is false; anything without the secret key.
+- Write actions: tools only read (no sending requests, no file changes).
+
+Later: `flowlens_run(endpoint, times)` (localhost; POST/PUT/DELETE need a click in the editor) and `flowlens_compare` (before/after).
+
+Not verified yet: inside a real Cursor/VS Code window (registration, agent asking "why is login slow?" on Twists).
+
 ## Known MVP Limits
 
 - Debug-stack highlights of a moved box return on the next pause.

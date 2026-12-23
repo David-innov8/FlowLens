@@ -27,12 +27,19 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "workspaceContains:**/*.csproj"
+    "workspaceContains:**/*.csproj",
+    "onStartupFinished"
   ],
   "extensionKind": [
     "workspace"
   ],
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "flowlens",
+        "label": "FlowLens"
+      }
+    ],
     "commands": [
       {
         "command": "flowlens.showFlow",
@@ -73,6 +80,18 @@
       {
         "command": "flowlens.forgetToken",
         "title": "FlowLens: Forget Saved Token"
+      },
+      {
+        "command": "flowlens.forgetAll",
+        "title": "FlowLens: Forget All Saved Data"
+      },
+      {
+        "command": "flowlens.setupClaude",
+        "title": "FlowLens: Set Up Claude Code"
+      },
+      {
+        "command": "flowlens.copyMcpConfig",
+        "title": "FlowLens: Copy MCP Config (other agents)"
       },
       {
         "command": "flowlens.showLog",
@@ -150,7 +169,18 @@
         "flowlens.ai.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show Explain / Ask… Turn off if your code must never be sent to an AI model."
+          "description": "Show Explain / Ask… and let AI agents read recordings over MCP. Turn off if your code must never be sent to an AI model."
+        },
+        "flowlens.mcp.port": {
+          "type": "number",
+          "default": 4319,
+          "description": "Port of FlowLens's MCP server for AI agents (only on 127.0.0.1, needs a secret key)."
+        },
+        "flowlens.keepRequestsHours": {
+          "type": "number",
+          "default": 24,
+          "minimum": 1,
+          "description": "Saved test requests, their answers and the saved token are deleted after this many hours. They are stored encrypted (AES-256-GCM, key in the OS keychain)."
         },
         "flowlens.codeLens": {
           "type": "boolean",

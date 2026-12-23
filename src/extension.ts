@@ -3,9 +3,10 @@ import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
 import { log } from './log';
+import { claudeSetup, mcpConfig, startMcp, stopMcp } from './mcp';
 import { isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
 import { dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
-import { isHttp, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
+import { forgetAll, forgetExpired, isHttp, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
@@ -180,13 +181,33 @@ export function activate(ctx: vscode.ExtensionContext) {
 
   checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
   autoAttach().catch((e) => log.warn(`auto-recording setup failed: ${e}`));
+  const prune = () => forgetExpired(ctx).catch((e) => log.warn(`removing old saved requests failed: ${e}`));
+  prune();
+  const hourly = setInterval(prune, 3_600_000);
+  startMcp(ctx).catch((e) => log.warn(`MCP server failed: ${e}`));
 
   ctx.subscriptions.push(
     log,
     status,
     { dispose: stopRecording },
+    { dispose: () => clearInterval(hourly) },
+    { dispose: stopMcp },
+    vscode.commands.registerCommand('flowlens.setupClaude', async () => {
+      if (!config().get('ai.enabled', true)) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      if (!cwd) return vscode.window.showInformationMessage('FlowLens: open a folder first.');
+      const error = await claudeSetup(ctx, cwd);
+      if (!error) return vscode.window.showInformationMessage('FlowLens: Claude Code is set up for this project. Start (or restart) `claude` here and ask "why is POST /api/login slow?".');
+      vscode.window.showErrorMessage(`FlowLens: couldn't set up Claude Code — ${error}. "FlowLens: Copy MCP Config" gives you the config to paste instead.`);
+    }),
+    vscode.commands.registerCommand('flowlens.copyMcpConfig', async () => {
+      if (!config().get('ai.enabled', true)) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
+      await vscode.env.clipboard.writeText(await mcpConfig(ctx));
+      vscode.window.showInformationMessage('FlowLens: MCP config copied — paste it into .mcp.json (Claude Code) or your agent\'s MCP settings. It contains a secret key: don\'t commit it.');
+    }),
     vscode.commands.registerCommand('flowlens.showLog', () => log.show()),
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('flowlens.ai.enabled') || e.affectsConfiguration('flowlens.mcp')) startMcp(ctx).catch((err) => log.warn(`MCP server failed: ${err}`));
       if (e.affectsConfiguration('flowlens.recording')) autoAttach().catch((err) => log.warn(`auto-recording setup failed: ${err}`));
       else if (e.affectsConfiguration('flowlens')) sendConfig();
     }),
@@ -261,6 +282,12 @@ export function activate(ctx: vscode.ExtensionContext) {
       await saveToken(ctx, '');
       ui.token();
       vscode.window.showInformationMessage('FlowLens: saved token removed.');
+    }),
+    vscode.commands.registerCommand('flowlens.forgetAll', async () => {
+      await forgetAll(ctx);
+      bar.clear();
+      ui.token();
+      vscode.window.showInformationMessage('FlowLens: saved test requests, answers and token removed.');
     }),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();

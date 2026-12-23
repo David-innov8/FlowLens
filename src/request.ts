@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import { resolveEntry, type EntryPoint } from './entrypoints';
 import { log } from './log';
@@ -16,10 +16,70 @@ export type RunUi = {
 
 let last: TestRequest | undefined;
 const baselines = new Map<string, Map<string, number>>(); // endpoint → box name → avg ms of the previous run
-const TOKEN = 'flowlens.token';
-const SAVED = 'flowlens.requests'; // endpoint label → last request + result, per workspace
-type Saved = Record<string, { request: TestRequest; result?: RunResult }>;
+const TOKEN = 'flowlens.token'; // OS keychain: { token, savedAt }
+const KEY = 'flowlens.key'; // OS keychain: AES-256 key for SAVED
+const SAVED = 'flowlens.requests'; // workspace storage, encrypted: endpoint label → last request + result
+type Saved = Record<string, { request: TestRequest; result?: RunResult; savedAt: number }>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const keepMs = () => vscode.workspace.getConfiguration('flowlens').get('keepRequestsHours', 24) * 3_600_000;
+
+async function cipherKey(ctx: vscode.ExtensionContext) {
+  let key = await ctx.secrets.get(KEY);
+  if (!key) await ctx.secrets.store(KEY, (key = randomBytes(32).toString('base64')));
+  return Buffer.from(key, 'base64');
+}
+
+/** Saved requests are stored as AES-256-GCM (iv 12 + tag 16 + data, base64); entries older than keepRequestsHours are dropped. */
+async function storeSaved(ctx: vscode.ExtensionContext, saved: Saved) {
+  if (!Object.keys(saved).length) return ctx.workspaceState.update(SAVED, undefined);
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', await cipherKey(ctx), iv);
+  const data = Buffer.concat([c.update(JSON.stringify(saved)), c.final()]);
+  await ctx.workspaceState.update(SAVED, Buffer.concat([iv, c.getAuthTag(), data]).toString('base64'));
+}
+
+async function loadSaved(ctx: vscode.ExtensionContext): Promise<Saved> {
+  const raw = ctx.workspaceState.get<string | Saved>(SAVED);
+  let saved: Saved = typeof raw === 'object' ? raw : {}; // before 0.3.4 this was plain text: encrypted below
+  if (typeof raw === 'string') {
+    try {
+      const b = Buffer.from(raw, 'base64');
+      const d = createDecipheriv('aes-256-gcm', await cipherKey(ctx), b.subarray(0, 12));
+      d.setAuthTag(b.subarray(12, 28));
+      saved = JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString());
+    } catch {
+      log.warn('saved test requests could not be decrypted (key gone or data changed) — dropped');
+    }
+  }
+  const fresh = Object.fromEntries(Object.entries(saved).filter(([, s]) => Date.now() - (s.savedAt ?? Date.now()) < keepMs()));
+  if (raw && (typeof raw === 'object' || Object.keys(fresh).length !== Object.keys(saved).length || !Object.keys(saved).length)) {
+    await storeSaved(ctx, Object.fromEntries(Object.entries(fresh).map(([k, s]) => [k, { ...s, savedAt: s.savedAt ?? Date.now() }])));
+  }
+  return fresh;
+}
+
+async function getToken(ctx: vscode.ExtensionContext): Promise<string | undefined> {
+  const raw = await ctx.secrets.get(TOKEN);
+  if (!raw) return;
+  if (!raw.startsWith('{')) return (await saveToken(ctx, raw), raw); // before 0.3.4: its 24 h start now
+  const { token, savedAt } = JSON.parse(raw);
+  if (Date.now() - savedAt < keepMs()) return token;
+  await ctx.secrets.delete(TOKEN);
+}
+
+/** Drops saved requests and the token once they are older than keepRequestsHours (run on load and hourly). */
+export const forgetExpired = async (ctx: vscode.ExtensionContext) => {
+  await loadSaved(ctx);
+  await getToken(ctx);
+};
+
+export async function forgetAll(ctx: vscode.ExtensionContext) {
+  await ctx.workspaceState.update(SAVED, undefined);
+  await ctx.workspaceState.update('flowlens.baseUrl', undefined);
+  await ctx.secrets.delete(TOKEN);
+  last = undefined;
+  baselines.clear();
+}
 
 const sample = (type: string): unknown =>
   /^(string|char)\??$/.test(type) ? ''
@@ -82,8 +142,8 @@ const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.interna
 /** Run bar for a diagram that starts at an HTTP endpoint: what was sent last time (and its answer), else defaults (route values = 1, example body). */
 export async function targetFor(ctx: vscode.ExtensionContext, entry: EntryPoint): Promise<{ request: TestRequest; result?: RunResult } | undefined> {
   if (!isHttp(entry)) return;
-  const saved = ctx.workspaceState.get<Saved>(SAVED, {})[entry.label];
-  if (saved) return saved;
+  const saved = (await loadSaved(ctx))[entry.label];
+  if (saved) return { request: saved.request, result: saved.result };
   const [verb, route] = entry.label.split(' ');
   const base: string = ctx.workspaceState.get('flowlens.baseUrl') ?? (await guessBaseUrl());
   const body = /^(POST|PUT|PATCH)$/.test(verb) ? await exampleBody(entry) : '';
@@ -101,13 +161,13 @@ export function describeToken(token: string | undefined): TokenState {
 }
 
 export const tokenState = async (ctx: vscode.ExtensionContext, full = false) => {
-  const token = await ctx.secrets.get(TOKEN);
+  const token = await getToken(ctx);
   return { ...describeToken(token), full: full ? token : undefined };
 };
 
 export const saveToken = async (ctx: vscode.ExtensionContext, token: string) => {
   token = token.trim().replace(/^Bearer\s+/i, '');
-  await (token ? ctx.secrets.store(TOKEN, token) : ctx.secrets.delete(TOKEN));
+  await (token ? ctx.secrets.store(TOKEN, JSON.stringify({ token, savedAt: Date.now() })) : ctx.secrets.delete(TOKEN));
 };
 
 /** Sends the last test request again and shows what got faster or slower. */
@@ -129,7 +189,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
   if (!(await ui.record())) return ui.result(failed('Recording could not start — see Output → FlowLens.'));
   const ids: string[] = [];
   const statuses = new Map<number, number>();
-  let token = await ctx.secrets.get(TOKEN);
+  let token = await getToken(ctx);
   const withToken = describeToken(token).preview;
   let error = '';
   let took = 0;
@@ -160,7 +220,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
           if (jwt && jwt !== token) {
             token = jwt;
             grabbed = true;
-            await ctx.secrets.store(TOKEN, jwt);
+            await saveToken(ctx, jwt);
           }
           took += Date.now() - t;
           statuses.set(res.status, (statuses.get(res.status) ?? 0) + 1);
@@ -213,7 +273,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     needsToken,
   };
   log.info(`test request ${req.verb} ${req.url}: ${result.summary}, ${runs.length} recorded`);
-  ctx.workspaceState.update(SAVED, { ...ctx.workspaceState.get<Saved>(SAVED, {}), [req.label]: { request: req, result } });
+  await storeSaved(ctx, { ...(await loadSaved(ctx)), [req.label]: { request: req, result, savedAt: Date.now() } });
   if (runs.length) {
     const flow = await traceFlow(runs, before);
     baselines.set(req.label, timings(flow));
