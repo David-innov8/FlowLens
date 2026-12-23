@@ -4,7 +4,7 @@ import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } fro
 import { log } from './log';
 import { isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
 import { dotnetSetup, goSetup, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
-import { forgetToken, replay, run, sendTestRequest, targetFor, type RunUi } from './request';
+import { isHttp, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
@@ -98,13 +98,34 @@ export function activate(ctx: vscode.ExtensionContext) {
       open({ type: 'graph:load', flow });
       toBar({ type: 'run:target', request });
     },
-    result: (summary, response, ok) => toBar({ type: 'run:result', summary, response, ok }),
+    result: (result) => toBar({ type: 'run:result', ...result }),
+    token: async () => post({ type: 'token:state', ...(await tokenState(ctx)) }),
   };
-  // Diagram starts at an HTTP endpoint → fill the Run bar with it.
+  // Diagram starts at an HTTP endpoint → fill the Run bar with it (and its last answer).
   const offerRun = async (root: MethodNode | undefined, entry?: EntryPoint) => {
     entry ??= root && (await findEntryPoints(vscode.Uri.parse(root.uri))).find((e) => e.uri.toString() === root.uri && e.pos.line >= root.range.start && e.pos.line <= root.range.end);
-    const request = entry && (await targetFor(ctx, entry));
-    if (request && initial?.type === 'graph:init' && initial.node.id === root?.id) toBar({ type: 'run:target', request });
+    const target = entry && (await targetFor(ctx, entry));
+    const shown = initial?.type === 'graph:init' ? initial.node.id : initial?.type === 'graph:load' ? initial.flow.root : undefined;
+    if (!target || shown !== root?.id) return;
+    toBar({ type: 'run:target', request: target.request });
+    if (target.result) toBar({ type: 'run:result', ...target.result });
+  };
+  const openEntry = async (e: EntryPoint) => {
+    known.clear();
+    const root = await resolveEntry(e);
+    if (root) openRoot(root);
+    else if (isHttp(e)) {
+      // Inline lambda (e.g. minimal API in Program.cs): no method box, but it can still be run.
+      const line = e.pos.line;
+      const node: MethodNode = { id: `${e.uri}#${line}`, name: e.label, detail: e.description, uri: e.uri.toString(), range: { start: line, end: line }, code: '', external: false, isInterface: false, spanOnly: true };
+      open({ type: 'graph:load', flow: { root: node.id, nodes: [node], edges: [], expanded: [], pinned: [] } });
+      return offerRun(node, e);
+    } else {
+      vscode.window.showTextDocument(e.uri, { selection: new vscode.Range(e.pos, e.pos) });
+      vscode.window.showInformationMessage(`FlowLens: ${e.label} is an inline lambda outside any method (e.g. top-level Program.cs), so there is no method box to start from.`);
+      return;
+    }
+    await offerRun(root, e);
   };
 
   checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
@@ -168,16 +189,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         entries.map((e) => ({ label: e.label, description: e.description, detail: vscode.workspace.asRelativePath(e.uri), e })),
         { placeHolder: 'Pick an entry point', matchOnDescription: true },
       );
-      if (!pick) return;
-      known.clear();
-      const root = await resolveEntry(pick.e);
-      if (!root && pick.e.kind === 'inline') {
-        vscode.window.showTextDocument(pick.e.uri, { selection: new vscode.Range(pick.e.pos, pick.e.pos) });
-        vscode.window.showInformationMessage(`FlowLens: ${pick.e.label} is an inline lambda outside any method (e.g. top-level Program.cs), so there is no method box to start from.`);
-        return;
-      }
-      openRoot(root);
-      offerRun(root, pick.e).catch((e) => log.warn(`run bar: ${e}`));
+      if (pick) await openEntry(pick.e);
     }),
     vscode.commands.registerCommand('flowlens.startRecording', async () => {
       const port = config().get('recording.port', 4318);
@@ -201,9 +213,20 @@ export function activate(ctx: vscode.ExtensionContext) {
         .showInformationMessage(`FlowLens is recording on ${forwarded.toString().replace(/\/$/, '')} (OTLP over HTTP, protobuf or JSON).`, 'Copy setup for my app')
         .then((choice) => choice && copySetup());
     }),
-    vscode.commands.registerCommand('flowlens.sendRequest', async () => sendTestRequest(ctx, await findEntryPoints(), ui)),
+    // Pick an endpoint → its diagram opens with the Run bar filled in; edit and press ▶ Run there.
+    vscode.commands.registerCommand('flowlens.sendRequest', async () => {
+      const pick = await vscode.window.showQuickPick(
+        (await findEntryPoints()).filter(isHttp).map((e) => ({ label: e.label, description: e.description, e })),
+        { placeHolder: 'Which endpoint should FlowLens call?', matchOnDescription: true },
+      );
+      if (pick) await openEntry(pick.e);
+    }),
     vscode.commands.registerCommand('flowlens.replayRequest', () => replay(ctx, ui)),
-    vscode.commands.registerCommand('flowlens.forgetToken', () => forgetToken(ctx)),
+    vscode.commands.registerCommand('flowlens.forgetToken', async () => {
+      await saveToken(ctx, '');
+      ui.token();
+      vscode.window.showInformationMessage('FlowLens: saved token removed.');
+    }),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();
       status.hide();
@@ -262,6 +285,7 @@ async function route(msg: ToExtension) {
       if (initial) post(initial);
       bar.forEach(post);
       post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden() });
+      ui.token();
       sendBreakpoints();
       showStack(vscode.debug.activeStackItem);
       break;
@@ -305,6 +329,16 @@ async function route(msg: ToExtension) {
       return run(ext, msg.request, ui);
     case 'request:pick':
       return vscode.commands.executeCommand('flowlens.sendRequest');
+    case 'token:set':
+      await saveToken(ext, msg.token);
+      return ui.token();
+    case 'token:reveal':
+      return post({ type: 'token:state', ...(await tokenState(ext, true)) });
+    case 'copy':
+      await vscode.env.clipboard.writeText(msg.text);
+      return vscode.window.showInformationMessage('FlowLens: copied.');
+    case 'setup:copy':
+      return vscode.commands.executeCommand('flowlens.copySetup');
   }
 }
 

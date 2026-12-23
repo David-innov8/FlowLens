@@ -19,6 +19,16 @@ export type MethodNode = {
 // Recorded run, for playback: when each box was busy (ms from the start of the request).
 export type Step = { id: string; start: number; end: number; error?: boolean };
 export type TestRequest = { label: string; verb: string; url: string; body: string; times: number };
+export type RunResult = {
+  summary: string; // "10× 200 · avg 41 ms · with token"
+  ok: boolean;
+  body: string; // last response body, JSON pretty-printed
+  headers: string; // last response headers, one per line
+  sent: string; // what was sent (token shortened); empty = nothing reached the app
+  recorded: boolean;
+  needsToken?: boolean; // got 401/403
+};
+export type TokenState = { preview?: string; exp?: number; full?: string }; // exp: ms since 1970; full only after "Show"
 
 export type CallEdge = {
   from: string;
@@ -52,7 +62,8 @@ export type ToWebview =
   | { type: 'graph:refresh'; moved: { from: string; node: MethodNode }[] } // code changed on disk
   | { type: 'config'; ai: boolean; hide?: string[] } // hide: extra call-name patterns for "Hide noise"
   | { type: 'run:target'; request: TestRequest } // fills the Run bar
-  | { type: 'run:result'; summary: string; response: string; ok: boolean };
+  | ({ type: 'run:result' } & RunResult)
+  | ({ type: 'token:state' } & TokenState);
 
 export type ToExtension =
   | { type: 'ready' }
@@ -64,4 +75,8 @@ export type ToExtension =
   | { type: 'flow:png'; dataUrl: string }
   | { type: 'flow:ai'; mode: 'explain' | 'ask'; flow: SavedFlow }
   | { type: 'request:run'; request: TestRequest }
-  | { type: 'request:pick' }; // "▶ Run…" with nothing filled in yet
+  | { type: 'request:pick' } // "▶ Run…" with nothing filled in yet
+  | { type: 'token:set'; token: string } // "" = clear
+  | { type: 'token:reveal' }
+  | { type: 'copy'; text: string }
+  | { type: 'setup:copy' };

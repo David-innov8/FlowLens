@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Span } from '../src/otlp';
 import { timings, traceFlow } from '../src/recording';
+import { describeToken } from '../src/request';
 
 // One request: 2 HTTP calls one after another, then the same SQL 3× (N+1). Times in µs.
 const run = (sqlMicros: number): Span[] => {
@@ -33,6 +34,15 @@ test('recorded runs: averages, heat, N+1 and one-after-another warnings, before/
 
   const second = await traceFlow([run(1_000)], timings(first));
   assert.equal(second.nodes.find((n) => n.name === 'SELECT')!.timing, '×3 · 3.0 ms (-6.0)');
+});
+
+test('token: shortened for display, expiry read from the JWT', () => {
+  const part = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const jwt = `${part({ alg: 'HS256' })}.${part({ sub: 'u1', exp: 2_000_000_000 })}.signature123`;
+  assert.deepEqual(describeToken(jwt), { preview: `${jwt.slice(0, 6)}…e123`, exp: 2_000_000_000_000 });
+  assert.deepEqual(describeToken('opaque-api-key-0123456789'), { preview: 'opaque…6789', exp: undefined });
+  assert.deepEqual(describeToken('short'), { preview: '•••••', exp: undefined });
+  assert.deepEqual(describeToken(undefined), {});
 });
 
 test('recorded runs: per-call stats, failures and the playback timeline of the typical run', async () => {

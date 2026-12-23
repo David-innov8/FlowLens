@@ -189,6 +189,14 @@ Open tickets:
 - `timeline` (median run, ms from start) → player: rAF, 1× ≈ 5 s, short steps stay lit ≥4% of the run, edges into busy boxes animate, view follows the newest busy box. Saved with the flow.
 - Verified: tests (status decoding, stats, timeline), webview in a browser (limit, noise, tree reveal, focus fit, LR, playback, run bar). Not yet in a real VS Code window.
 
+## Post-MVP 7 — Request DX (token, response)
+
+- No popups during a run: `▶ Run…` / Send Test Request only picks the endpoint and opens its diagram with the Run bar; inline minimal-API lambdas get a placeholder box so they can be run too.
+- Token lives in the Run bar (`token:set` / `token:reveal` / `token:state`): preview + JWT expiry, Save token / Show / Copy / Clear. 401/403 → `needsToken` opens the field. Login responses with a JWT are saved automatically.
+- `RunResult` (summary incl. with/without token, pretty body ≤20 kB, headers, what was sent with the token shortened, recorded) → Response box off the root + side panel; saved per endpoint in `workspaceState` and restored with the Run bar.
+- No recording → still shows the response, plus a "Copy setup" hint instead of a warning popup.
+- `test/request.test.ts`: fake app (login + protected endpoint + self-recording) drives `run()`: 401 → needsToken; login → token saved; next call sends it; results saved per endpoint; token never shown whole.
+
 ## Known MVP Limits
 
 - Debug-stack highlights of a moved box return on the next pause.

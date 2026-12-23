@@ -274,6 +274,42 @@ body,
   box-shadow: 0 0 16px 4px #e51400;
 }
 
+.box.response {
+  cursor: pointer;
+}
+
+.box.response.good {
+  border-color: #009e73;
+}
+
+.box.response .code {
+  overflow: hidden;
+  padding-left: 8px;
+}
+
+.hint {
+  opacity: 0.75;
+}
+
+.toolbar button.bad-btn {
+  background: #e51400;
+  color: #fff;
+}
+
+.token-full {
+  user-select: text;
+  word-break: break-all;
+  font-size: 11px;
+}
+
+.snippet.big {
+  max-height: 45vh;
+}
+
+.details summary {
+  cursor: pointer;
+}
+
 .dot {
   fill: #56b4e9;
   filter: drop-shadow(0 0 5px #56b4e9);
@@ -330,20 +366,12 @@ body,
   padding: 2px 6px;
 }
 
-.body,
-.response {
+.body {
   height: 120px;
   margin: 0;
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 12px;
   resize: vertical;
-}
-
-.response {
-  height: auto;
-  max-height: 200px;
-  overflow: auto;
-  white-space: pre-wrap;
 }
 
 .ok {

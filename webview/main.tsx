@@ -22,7 +22,7 @@ import dagre from '@dagrejs/dagre';
 import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
-import type { CallEdge, MethodNode, SavedFlow, Step, TestRequest, ThreadStack, ToExtension, ToWebview } from '../src/types';
+import type { CallEdge, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
 
 declare function acquireVsCodeApi(): { postMessage(msg: ToExtension): void };
 const vscode = acquireVsCodeApi();
@@ -202,7 +202,24 @@ function DataEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPo
   );
 }
 
-const nodeTypes = { method: MethodBox, more: MoreBox };
+// What the endpoint answered, hanging off the first box. Click → full response in the side panel.
+const RESPONSE_HEIGHT = HEADER + 3 * LINE + 8;
+type ResponseData = RunResult & { dir: Dir; onClick: () => void };
+function ResponseBox({ data: d }: NodeProps<Node<ResponseData, 'response'>>) {
+  return (
+    <div className={`box response ${d.ok ? 'good' : 'failed'}`} onClick={d.onClick} title="Click for the full response">
+      <Handle type="target" position={d.dir === 'TB' ? Position.Top : Position.Left} />
+      <div className="header">
+        <span className="name">
+          ← Response<span className="detail"> {d.summary}</span>
+        </span>
+      </div>
+      <pre className="code">{d.body.split('\n').slice(0, 3).join('\n') || '(empty body)'}</pre>
+    </div>
+  );
+}
+
+const nodeTypes = { method: MethodBox, more: MoreBox, response: ResponseBox };
 const edgeTypes = { data: DataEdge };
 const toggled = (s: Set<string>, id: string) => {
   const next = new Set(s);
@@ -235,10 +252,14 @@ function Flow() {
   const [query, setQuery] = useState('');
   const [focus, setFocus] = useState<string>();
   const [target, setTarget] = useState<TestRequest>();
-  const [result, setResult] = useState<{ summary: string; response: string; ok: boolean }>();
+  const [result, setResult] = useState<RunResult>();
   const [running, setRunning] = useState(false);
   const [showBody, setShowBody] = useState(false);
-  const [showResponse, setShowResponse] = useState(false);
+  const [showResponse, setShowResponse] = useState(false); // side panel shows the response instead of box details
+  const [token, setToken] = useState<TokenState>({});
+  const [showToken, setShowToken] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const awaiting = useRef(false); // a Run from this bar is in flight: open the response when it lands
   const [timeline, setTimeline] = useState<Step[]>([]);
   const [t, setT] = useState(0); // playback clock, ms into the request
   const [playing, setPlaying] = useState(false);
@@ -313,10 +334,17 @@ function Flow() {
       } else if (m.type === 'run:target') {
         setTarget(m.request);
         setResult(undefined);
+      } else if (m.type === 'token:state') {
+        setToken(m);
       } else if (m.type === 'run:result') {
         setResult(m);
         setRunning(false);
-        if (m.ok) setPlaying(true); // play the new recording right away
+        if (m.needsToken) setShowToken(true);
+        if (awaiting.current) {
+          awaiting.current = false;
+          if (m.sent) setShowResponse(true);
+          if (m.recorded) setPlaying(true); // play the new recording right away
+        }
       } else if (m.type === 'graph:refresh') {
         // Boxes whose method moved get a new id (uri#line): rename them everywhere.
         const to = new Map(m.moved.map((x) => [x.from, x.node.id]));
@@ -430,11 +458,17 @@ function Flow() {
     more.forEach((m) => g.setNode(m.id, { width: WIDTH, height: HEADER }));
     shownEdges.forEach((e) => g.setEdge(e.from, e.to));
     more.forEach((m) => g.setEdge(m.parent, m.id));
+    const answered = !!result?.sent && visible.has(root);
+    if (answered) {
+      g.setNode('response', { width: WIDTH, height: RESPONSE_HEIGHT });
+      g.setEdge(root, 'response');
+    }
     dagre.layout(g);
     const at = (id: string, h: number) => ({ x: g.node(id).x - WIDTH / 2, y: g.node(id).y - h / 2 });
     const pos = Object.fromEntries([...visible].map((id) => [id, at(id, size(id))]));
-    return { pos, shownEdges, more: more.map((m) => ({ ...m, ...at(m.id, HEADER) })), tree, chain };
-  }, [root, nodes, edges, expanded, pinned, showExternal, showPipeline, hideNoise, hide, showAll, focusMode, focus, dir, opened, allCode, threads]);
+    const response = answered ? at('response', RESPONSE_HEIGHT) : undefined;
+    return { pos, shownEdges, more: more.map((m) => ({ ...m, ...at(m.id, HEADER) })), response, tree, chain };
+  }, [root, nodes, edges, expanded, pinned, showExternal, showPipeline, hideNoise, hide, showAll, focusMode, focus, dir, opened, allCode, threads, result]);
 
   // One path per thread: its frames plus interface nodes sitting between two of its frames.
   const shownThreads = allThreads ? threads : threads.slice(0, 1);
@@ -604,6 +638,25 @@ function Flow() {
     };
   });
   for (const m of layout.more) flowEdges.push({ id: `${m.parent}->${m.id}`, source: m.parent, target: m.id, style: { strokeDasharray: '2 4' } });
+  const nodesAndResponse: Node[] = [...flowNodes];
+  if (layout.response && result) {
+    nodesAndResponse.push({
+      id: 'response',
+      type: 'response',
+      position: layout.response,
+      width: WIDTH,
+      height: RESPONSE_HEIGHT,
+      data: { ...result, dir, onClick: () => setShowResponse(true) },
+    });
+    flowEdges.push({
+      id: 'response-edge',
+      source: root,
+      target: 'response',
+      label: 'returns',
+      markerEnd: { type: MarkerType.ArrowClosed },
+      style: { strokeDasharray: '2 4', stroke: result.ok ? '#009e73' : '#e51400' },
+    });
+  }
 
   const snapshot = (visibleOnly: boolean): SavedFlow => ({
     root,
@@ -647,6 +700,12 @@ function Flow() {
   }, [threads]);
 
   const sel = focus ? nodes[focus] : undefined;
+  const expired = !!token.exp && token.exp < Date.now();
+  const expiry = !token.exp ? '' : expired ? ' · expired' : ` · ${Math.max(1, Math.round((token.exp - Date.now()) / 60000))} min left`;
+  const submitToken = () => {
+    vscode.postMessage({ type: 'token:set', token: tokenInput });
+    setTokenInput('');
+  };
   const hasBody = !!target && !['GET', 'DELETE'].includes(target.verb);
 
   return (
@@ -680,7 +739,7 @@ function Flow() {
       )}
       <div className="canvas">
         <ReactFlow
-          nodes={flowNodes}
+          nodes={nodesAndResponse}
           edges={flowEdges}
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
@@ -689,7 +748,11 @@ function Flow() {
           onlyRenderVisibleElements={!exporting}
           minZoom={0.1}
           forceColorMode={scheme}
-          onNodeClick={(_, n) => n.type === 'method' && setFocus(n.id)}
+          onNodeClick={(_, n) => {
+            if (n.type !== 'method') return;
+            setFocus(n.id);
+            setShowResponse(false);
+          }}
           onPaneClick={() => setFocus(undefined)}
         >
           <Panel position="top-left" className="toolbar main">
@@ -792,19 +855,59 @@ function Flow() {
                   onClick={() => {
                     setRunning(true);
                     setResult(undefined);
+                    awaiting.current = true;
                     vscode.postMessage({ type: 'request:run', request: target });
                   }}
                 >
                   {running ? 'Running…' : '▶ Run'}
                 </button>
+                <button
+                  className={expired ? 'bad-btn' : undefined}
+                  title={`Token sent as "Authorization: Bearer …" (localhost only, kept in the editor's secret storage). Click to ${showToken ? 'close' : 'paste, show or clear it'}.`}
+                  onClick={() => setShowToken(!showToken)}
+                >
+                  🔑 {token.preview ? `${token.preview}${expiry}` : 'No token'}
+                </button>
                 {result && <span className={result.ok ? 'ok' : 'bad'}>{result.summary}</span>}
-                {result?.response && <button onClick={() => setShowResponse(!showResponse)}>Response</button>}
+                {result?.sent && <button onClick={() => setShowResponse(true)}>Response</button>}
               </div>
             )}
+            {target && showToken && (
+              <div className="row">
+                <input
+                  className="url"
+                  type="password"
+                  placeholder="Paste a token, then Enter"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && submitToken()}
+                />
+                <button className="primary" disabled={!tokenInput.trim()} onClick={submitToken}>
+                  Save token
+                </button>
+                {token.preview && (
+                  <>
+                    <button onClick={() => (token.full ? setToken({ ...token, full: undefined }) : vscode.postMessage({ type: 'token:reveal' }))}>{token.full ? 'Hide' : 'Show'}</button>
+                    {token.full && <button onClick={() => vscode.postMessage({ type: 'copy', text: token.full! })}>Copy</button>}
+                    <button onClick={() => vscode.postMessage({ type: 'token:set', token: '' })}>Clear</button>
+                  </>
+                )}
+                <span className="hint">
+                  {token.preview ? 'Saved — sent with every run.' : 'None saved — runs go without one.'} Tip: ▶ Run your login endpoint and its token is saved for you.
+                </span>
+              </div>
+            )}
+            {showToken && token.full && <code className="token-full">{token.full}</code>}
             {hasBody && showBody && (
               <textarea className="body nowheel" spellCheck={false} value={target.body} onChange={(e) => setTarget({ ...target, body: e.target.value })} />
             )}
-            {result?.response && showResponse && <pre className="response nowheel">{result.response}</pre>}
+            {result?.needsToken && <div className="row bad">The app said “not allowed” (401/403), so this endpoint needs a token: paste one under 🔑, or ▶ Run your login endpoint first.</div>}
+            {result?.sent && !result.recorded && (
+              <div className="row hint">
+                No recording arrived, so no timings or animation yet — your app needs the recording setup (one time).
+                <button onClick={() => vscode.postMessage({ type: 'setup:copy' })}>Copy setup</button>
+              </div>
+            )}
             {layout.chain.length > 1 && (
               <div className="row crumbs">
                 {layout.chain.map((id, i) => (
@@ -835,7 +938,28 @@ function Flow() {
                 ))}
               </div>
             )}
-            {sel && (
+            {showResponse && result?.sent && (
+              <div className="toolbar details nowheel">
+                <div className="row">
+                  <b className="name">Response</b>
+                  <button onClick={() => vscode.postMessage({ type: 'copy', text: result.body })}>Copy body</button>
+                  <button title="Close" onClick={() => setShowResponse(false)}>
+                    ✕
+                  </button>
+                </div>
+                <div className={result.ok ? 'ok' : 'bad'}>{result.summary}</div>
+                <pre className="snippet big">{result.body || '(empty body)'}</pre>
+                <details>
+                  <summary>Response headers</summary>
+                  <pre className="snippet">{result.headers}</pre>
+                </details>
+                <details>
+                  <summary>What was sent</summary>
+                  <pre className="snippet">{result.sent}</pre>
+                </details>
+              </div>
+            )}
+            {sel && !(showResponse && result?.sent) && (
               <div className="toolbar details nowheel">
                 <div className="row">
                   <b className="name">{sel.name}</b>

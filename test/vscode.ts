@@ -17,4 +17,10 @@ export const workspace = {
 };
 export const commands = { executeCommand: async () => undefined };
 const noop = () => {};
-export const window = { createOutputChannel: () => ({ info: noop, warn: noop, error: noop, trace: noop, show: noop, dispose: noop }) };
+export const ProgressLocation = { Notification: 15, Window: 10 };
+export const window = {
+  createOutputChannel: () => ({ info: noop, warn: noop, error: noop, trace: noop, show: noop, dispose: noop }),
+  withProgress: (_: unknown, task: (progress: unknown, cancel: unknown) => unknown) => task({ report: noop }, { isCancellationRequested: false }),
+  showErrorMessage: async () => undefined,
+  showInformationMessage: async () => undefined,
+};
