@@ -44,7 +44,7 @@ static class Recorder
     static readonly ConcurrentQueue<Span> Queue = new();
     static readonly ConcurrentDictionary<string, bool> AppFile = new();
     static readonly ConcurrentDictionary<Guid, Span> Commands = new();
-    static string host = "", service = "";
+    static string host = "", path = "/v1/traces", service = "";
     static int port;
     static Timer? timer;
 
@@ -54,7 +54,9 @@ static class Recorder
         service = Assembly.GetEntryAssembly()?.GetName().Name ?? "";
         if (string.IsNullOrEmpty(endpoint) || Tool.IsMatch(service)) return;
         var uri = new Uri(endpoint);
+        if (uri.Host is not ("127.0.0.1" or "localhost" or "::1")) return;
         (host, port) = (uri.Host, uri.Port);
+        if (uri.AbsolutePath.Length > 1) path = $"{uri.AbsolutePath.TrimEnd('/')}/v1/traces";
 
         ActivitySource.AddActivityListener(new ActivityListener
         {
@@ -192,7 +194,7 @@ static class Recorder
         tcp.Connect(host, port);
         using var stream = tcp.GetStream();
         stream.Write(Encoding.ASCII.GetBytes(
-            $"POST /v1/traces HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"));
+            $"POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"));
         stream.Write(body);
         stream.ReadByte();
     }

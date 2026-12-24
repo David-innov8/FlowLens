@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isRecording, startRecording, stopRecording, traces, type Span } from '../src/otlp';
-import { announce, peers, pullSpans, secret } from '../src/windows';
+import { announce, peerProof, peers, pullSpans, secret, signReply, verifyPeer } from '../src/windows';
 
 const span = (traceId: string, spanId: string, name: string): Span => ({ traceId, spanId, parentId: '', name, start: 0, end: 1, attrs: {} });
 
@@ -13,29 +13,35 @@ test('windows: one shared secret, peers list skips this and closed windows, span
   assert.equal(secret(), secret());
 
   // Another window (pid of a live process) that recorded the middleware part of request "t1".
+  const seenUrls: string[] = [];
   const other = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      if (req.url !== `/flowlens/${secret()}/spans`) return res.writeHead(404).end();
+      seenUrls.push(req.url!);
+      const [, , sig, what] = req.url!.split('/');
+      if (!verifyPeer((other.address() as { port: number }).port, what, body, sig) || what !== 'spans') return res.writeHead(404).end();
       const ids: string[] = JSON.parse(body);
-      res.end(JSON.stringify(Object.fromEntries(ids.map((id) => [id, id === 't1' ? [span('t1', 'mw', 'GET /mw'), span('t1', 'a', 'dup')] : []]))));
+      res.end(JSON.stringify(signReply(Object.fromEntries(ids.map((id) => [id, id === 't1' ? [span('t1', 'mw', 'GET /mw'), span('t1', 'a', 'dup')] : []])))));
     });
   });
   await new Promise<void>((r) => other.listen(0, '127.0.0.1', r));
+  const otherPort = (other.address() as { port: number }).port;
   const dir = join(process.env.FLOWLENS_HOME!, 'windows');
   announce(1, false); // creates the folder
-  writeFileSync(join(dir, `${process.ppid}.json`), JSON.stringify({ pid: process.ppid, name: 'Middleware', port: (other.address() as { port: number }).port, outside: true }));
-  writeFileSync(join(dir, '999999.json'), JSON.stringify({ pid: 999999, name: 'Closed', port: 1, outside: false }));
+  writeFileSync(join(dir, `${process.ppid}.json`), JSON.stringify({ pid: process.ppid, name: 'Middleware', port: otherPort, outside: true, sig: peerProof(`${process.ppid}:${otherPort}`) }));
+  writeFileSync(join(dir, '1.json'), JSON.stringify({ pid: 1, name: 'SpoofedNoSig', port: otherPort, outside: false }));
+  writeFileSync(join(dir, '999999.json'), JSON.stringify({ pid: 999999, name: 'Closed', port: 1, outside: false, sig: peerProof('999999:1') }));
 
   try {
     announce(1234, false);
-    assert.deepEqual(peers().map((p) => p.name), ['Middleware']); // not this window, not the closed one
+    assert.deepEqual(peers().map((p) => p.name), ['Middleware']); // skips this window, closed ones and unsigned/spoofed ones
     assert.equal(existsSync(join(dir, '999999.json')), false);
 
     traces.set('t1', [span('t1', 'a', 'POST /login')]);
     await pullSpans(['t1', 't2']);
     assert.deepEqual(traces.get('t1')!.map((s) => s.name), ['POST /login', 'GET /mw']); // merged, no duplicate
+    assert.ok(seenUrls.length > 0 && seenUrls.every((u) => !u.includes(secret())), 'raw secret never sent to peer ports');
     assert.equal(traces.has('t2'), false);
 
     announce(undefined, false);

@@ -21,6 +21,7 @@ import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
 import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.vfs.VirtualFile
@@ -54,6 +55,7 @@ import com.intellij.xdebugger.frame.XStackFrame
 import com.intellij.xdebugger.frame.XSuspendContext
 import java.awt.datatransfer.StringSelection
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import javax.swing.JComponent
@@ -118,7 +120,7 @@ class Host(private val project: Project) : Disposable {
     private fun ui(block: () -> Unit) = ApplicationManager.getApplication().invokeLater(block)
     private fun smartRead(block: () -> Unit) =
         ApplicationManager.getApplication().executeOnPooledThread { DumbService.getInstance(project).runReadActionInSmartMode(block) }
-    private fun fileOf(uri: String) = VirtualFileManager.getInstance().findFileByUrl(uri)
+    private fun fileOf(uri: String) = VirtualFileManager.getInstance().findFileByUrl(uri)?.takeIf { ProjectFileIndex.getInstance(project).isInContent(it) }
 
     fun component(): JComponent {
         val b = JBCefBrowser()
@@ -127,11 +129,15 @@ class Host(private val project: Project) : Disposable {
         val query = JBCefJSQuery.create(b as JBCefBrowserBase)
         query.addHandler { json -> handle(json); null }
         val res = { name: String -> javaClass.getResource("/web/$name")!!.readText() }
+        val nonce = UUID.randomUUID().toString().replace("-", "")
+        val origin = "http://flowlens.local"
         b.loadHTML(
             res("host.html")
-                .replace("/*HOST_BRIDGE*/", "window.flowlensSend = function (m) { ${query.inject("m")} };")
+                .replace("script-src 'self';", "script-src 'nonce-$nonce';")
+                .replace("<!--HOST_BRIDGE-->", "<script nonce=\"$nonce\">window.flowlensSend = function (m) { ${query.inject("m")} };</script>")
                 .replace("<link rel=\"stylesheet\" href=\"webview.css\" />", "<style>${res("webview.css")}</style>")
-                .replace("<script src=\"webview.js\"></script>", "<script>${res("webview.js")}</script>"),
+                .replace("<script src=\"webview.js\"></script>", "<script nonce=\"$nonce\">${res("webview.js")}</script>"),
+            origin, // real origin, so post() targets flowlens.local instead of about:blank
         )
         return b.component
     }
@@ -356,16 +362,13 @@ class Host(private val project: Project) : Disposable {
     }
 
     fun openFlow() = ui {
-        val base = project.guessProjectDir()
+        val base = project.guessProjectDir() ?: return@ui
         val file = FileChooser.chooseFile(FileChooserDescriptorFactory.createSingleFileDescriptor("json"), project, base) ?: return@ui
         val flow = gson.fromJson(String(file.contentsToByteArray()), SavedFlow::class.java)
         interfaces.clear()
         show(mapOf("type" to "graph:load", "flow" to mapUris(flow) { p ->
-            when {
-                "://" in p -> p
-                p.startsWith("/") || Regex("^[A-Za-z]:").containsMatchIn(p) -> "file://$p"
-                else -> "${base?.url}/$p"
-            }
+            if ("://" in p || p.startsWith("/") || p.contains("..") || Regex("^[A-Za-z]:").containsMatchIn(p)) ""
+            else fileOf("${base.url}/$p")?.url ?: ""
         }))
     }
 
@@ -389,8 +392,12 @@ class Host(private val project: Project) : Disposable {
         ) + flow.nodes.filter { !it.code.isNullOrEmpty() }.map {
             "### ${it.name} (${it.uri.removePrefix("$base/")}:${it.range.start + 1})\n```\n${it.code.lines().take(80).joinToString("\n")}\n```"
         } + "Question: $question").joinToString("\n\n")
-        CopyPasteManager.getInstance().setContents(StringSelection(prompt))
-        status("prompt (diagram + code) copied — paste it into AI Assistant or any AI chat" + if (mode == "ask") " and type your question at the end." else ".")
+        ui {
+            if (Messages.showYesNoDialog(project, "Copy the diagram and method code to your clipboard?", "FlowLens", null) == Messages.YES) {
+                CopyPasteManager.getInstance().setContents(StringSelection(prompt))
+                status("prompt (diagram + code) copied — paste it into AI Assistant or any AI chat" + if (mode == "ask") " and type your question at the end." else ".")
+            }
+        }
     }
 }
 

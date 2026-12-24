@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -33,6 +33,24 @@
   "extensionKind": [
     "workspace"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In untrusted folders, FlowLens shows static code flows only — recording, test requests, .NET auto-attach, git history and the MCP server stay off until you trust the folder.",
+      "restrictedConfigurations": [
+        "flowlens.recording.host",
+        "flowlens.recording.port",
+        "flowlens.recording.token",
+        "flowlens.recording.autoAttach",
+        "flowlens.recording.hideSecrets",
+        "flowlens.ai.enabled",
+        "flowlens.ai.allowRun",
+        "flowlens.mcp.port",
+        "flowlens.hideCalls",
+        "flowlens.checkForUpdates"
+      ]
+    }
+  },
   "contributes": {
     "mcpServerDefinitionProviders": [
       {
@@ -100,6 +118,10 @@
       {
         "command": "flowlens.showLog",
         "title": "FlowLens: Show Log"
+      },
+      {
+        "command": "flowlens.checkForUpdates",
+        "title": "FlowLens: Check for Updates"
       }
     ],
     "walkthroughs": [
@@ -112,28 +134,42 @@
             "id": "endpoint",
             "title": "Pick an endpoint",
             "description": "List your HTTP, gRPC and SignalR entry points and open one as a diagram.\n[Show Entry Points](command:flowlens.showEntryPoints)",
-            "media": { "markdown": "README.md" },
-            "completionEvents": ["onCommand:flowlens.showEntryPoints"]
+            "media": {
+              "markdown": "README.md"
+            },
+            "completionEvents": [
+              "onCommand:flowlens.showEntryPoints"
+            ]
           },
           {
             "id": "flow",
             "title": "Open a flow from code",
             "description": "Click **▶ Flow** above a controller action or handler, or right-click any method → FlowLens: Show Flow From Here. Click **+** on a box to see what it calls.",
-            "media": { "markdown": "README.md" },
-            "completionEvents": ["onCommand:flowlens.showFlow"]
+            "media": {
+              "markdown": "README.md"
+            },
+            "completionEvents": [
+              "onCommand:flowlens.showFlow"
+            ]
           },
           {
             "id": "debug",
             "title": "Set a breakpoint and debug",
             "description": "Click a line number inside a box to set a breakpoint, then start debugging. When it pauses, the path lights up — one colour per thread.",
-            "media": { "markdown": "README.md" }
+            "media": {
+              "markdown": "README.md"
+            }
           },
           {
             "id": "record",
             "title": "Record a real request",
             "description": ".NET 8+: start your app in a new terminal (or debug it) and ▶ Run — FlowLens records it, no setup. Other languages or Docker: add OpenTelemetry, start the receiver, send a request, then open it.\n[Copy Setup](command:flowlens.copySetup)\n[Start Recording](command:flowlens.startRecording)",
-            "media": { "markdown": "README.md" },
-            "completionEvents": ["onCommand:flowlens.startRecording"]
+            "media": {
+              "markdown": "README.md"
+            },
+            "completionEvents": [
+              "onCommand:flowlens.startRecording"
+            ]
           }
         ]
       }
@@ -153,21 +189,31 @@
         "flowlens.recording.port": {
           "type": "number",
           "default": 4318,
+          "scope": "machine",
           "description": "Port for apps outside the editor (Docker, other machines, Copy Recording Setup). 4318 is the OpenTelemetry default. Apps started in an editor window are recorded on that window's own port; with several windows, the first one gets this port (\"FlowLens: Receive Outside Apps Here\" moves it)."
         },
         "flowlens.recording.host": {
           "type": "string",
           "default": "127.0.0.1",
-          "description": "Address for the OTLP receiver. Set to \"0.0.0.0\" so apps in other Docker containers can reach it."
+          "scope": "machine",
+          "description": "Address for the OTLP receiver. Set to \"0.0.0.0\" (along with \"flowlens.recording.token\") so apps in other Docker containers can reach it."
+        },
+        "flowlens.recording.token": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Shared token required in Authorization: Bearer <token> or x-flowlens-token when exposing the OTLP receiver outside 127.0.0.1 / localhost."
         },
         "flowlens.recording.autoAttach": {
           "type": "boolean",
           "default": true,
-          "description": "Record .NET 8+ apps started from the editor's terminals and debugger without any setup in the app (FlowLens sets DOTNET_STARTUP_HOOKS there). Restart the app in a new terminal after changing this."
+          "scope": "machine",
+          "description": "Record .NET 8+ apps started from the editor's terminals and debugger without any setup in the app (FlowLens verifies FlowLens.StartupHook.dll and sets DOTNET_STARTUP_HOOKS). Restart the app in a new terminal after changing this."
         },
         "flowlens.recording.hideSecrets": {
           "type": "boolean",
           "default": true,
+          "scope": "machine",
           "description": "Hide likely secrets in recordings: SQL values, query-string values, and attributes named like password, token, cookie or authorization."
         },
         "flowlens.ai.enabled": {
@@ -175,16 +221,32 @@
           "default": true,
           "description": "Show Explain / Ask… and let AI agents read recordings over MCP. Turn off if your code must never be sent to an AI model."
         },
+        "flowlens.ai.allowRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let AI agents call endpoints on localhost through flowlens_run (GET runs directly; POST/PUT/PATCH/DELETE ask first). Set to false for strict read-only MCP access."
+        },
         "flowlens.mcp.port": {
           "type": "number",
           "default": 4319,
+          "scope": "machine",
           "description": "Port of FlowLens's MCP server for AI agents (only on 127.0.0.1, at a secret address). With several editor windows, one serves agents with the recordings of all windows."
         },
         "flowlens.keepRequestsHours": {
           "type": "number",
           "default": 24,
           "minimum": 1,
+          "maximum": 720,
+          "scope": "machine",
           "description": "Saved test requests, their answers and the saved token are deleted after this many hours. They are stored encrypted (AES-256-GCM, key in the OS keychain)."
+        },
+        "flowlens.keepRunsDays": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 365,
+          "scope": "machine",
+          "description": "Recorded runs (History, before/after) are kept in the editor's hidden storage (AES-256-GCM encrypted via OS keychain, outside your repo) for this many days."
         },
         "flowlens.codeLens": {
           "type": "boolean",
@@ -193,14 +255,17 @@
         },
         "flowlens.hideCalls": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "Extra calls to hide when \"Hide noise\" is on (regular expressions matched against the method name, e.g. \"^Validate\" or \"^AuditLog\\.\")."
         },
         "flowlens.checkForUpdates": {
           "type": "boolean",
-          "default": true,
-          "description": "Offer new versions from GitHub Releases (only needed when installed from a .vsix file)."
+          "default": false,
+          "scope": "machine",
+          "description": "Check GitHub Releases automatically on startup (off by default so FlowLens makes zero background internet calls; use \"FlowLens: Check for Updates\" anytime)."
         }
       }
     }
@@ -211,7 +276,7 @@
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "esbuild test/*.test.ts --bundle --platform=node --format=cjs --outdir=dist-test --alias:vscode=./test/vscode.ts --log-level=error && node --test dist-test/*.test.js",
-    "vscode:prepublish": "npm run build && npm run build:agent",
+    "vscode:prepublish": "npm run build:agent && npm run build",
     "package": "vsce package --no-dependencies",
     "release": "mkdir -p releases && vsce package --no-dependencies -o releases/flowlens.vsix",
     "publish:ovsx": "ovsx publish --no-dependencies"

@@ -3,6 +3,7 @@
 <html>
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; script-src 'self';" />
     <link rel="stylesheet" href="webview.css" />
     <style>
       body {
@@ -12,13 +13,7 @@
         --vscode-editor-font-family: Consolas, Menlo, monospace;
       }
     </style>
-    <script>
-      /*HOST_BRIDGE*/
-      window.acquireVsCodeApi = () => ({
-        postMessage: (m) => (window.chrome && chrome.webview ? chrome.webview.postMessage(m) : window.flowlensSend(JSON.stringify(m))),
-      });
-      if (window.chrome && chrome.webview) chrome.webview.addEventListener('message', (e) => window.postMessage(e.data, '*'));
-    </script>
+    <!--HOST_BRIDGE-->
   </head>
   <body>
     <div id="root"></div>

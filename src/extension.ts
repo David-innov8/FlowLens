@@ -1,17 +1,22 @@
-import { existsSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
+import { compare, describeRun, listRuns, loadRun, pruneRuns } from './history';
 import { log } from './log';
-import { claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from './mcp';
-import { closePort, isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
-import { announce, ask, peers, secret } from './windows';
+import { aiAllowed, claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from './mcp';
+import { closePort, isRecording, isRequest, redact, startRecording, stopRecording, traces } from './otlp';
+import { announce, ask, peers, signReply, verifyPeer } from './windows';
 import { dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
-import { forgetAll, forgetExpired, isHttp, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
+import { forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
+declare const __HOOK_SHA256__: string | undefined;
 const MAX_THREADS = 50;
+const hookToken = randomBytes(16).toString('hex'); // per-window RAM token for FLOWLENS_ENDPOINT (never the MCP secret)
 
 let panel: vscode.WebviewPanel | undefined;
 let initial: ToWebview | undefined; // what a freshly loaded webview should show
@@ -25,12 +30,15 @@ const toBar = (msg: ToWebview) => {
   bar.set(msg.type, msg);
   post(msg);
 };
+const trusted = () => vscode.workspace.isTrusted !== false;
 const config = () => vscode.workspace.getConfiguration('flowlens');
-const hidden = () => config().get<string[]>('hideCalls', []);
+const hidden = () => (trusted() ? config().get<string[]>('hideCalls', []) : []);
 let hookEnv: Record<string, string> | undefined; // set while .NET apps started in the editor are recorded
+let endpoints: Promise<EntryPoint[]> | undefined; // HTTP endpoints for the search box; rebuilt after a file is saved
+let openEndpoint: (e: EntryPoint) => Promise<void>;
 let ownPort: number | undefined; // this window's recording port
 let outside = false; // this window also has the shared port for apps outside the editor
-const sendConfig = () => post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden(), attach: !!hookEnv });
+const sendConfig = () => post({ type: 'config', ai: aiAllowed(), hide: hidden(), attach: !!hookEnv });
 
 const sourceBreakpoints = () =>
   vscode.debug.breakpoints.filter((b): b is vscode.SourceBreakpoint => b instanceof vscode.SourceBreakpoint);
@@ -104,13 +112,15 @@ export function activate(ctx: vscode.ExtensionContext) {
     updateStatus();
   };
   // Other FlowLens windows: spans of their requests, agent tool calls, "give me the port for outside apps".
+  // Every answer is HMAC-signed, so a rogue process on a freed peer port cannot feed fake data to another window's agent.
   const peerApi = async (url: string, body: string) => {
-    const [, , key, what] = url.split('/');
-    if (key !== secret()) return;
-    if (what === 'spans') return Object.fromEntries((JSON.parse(body) as string[]).map((id) => [id, traces.get(id) ?? []]));
+    const [, , sig, what] = url.split('/');
+    if (!ownPort || !verifyPeer(ownPort, what, body, sig)) return;
+    if (what === 'spans') return signReply(Object.fromEntries((JSON.parse(body) as string[]).map((id) => [id, (traces.get(id) ?? []).map(redact)])));
     if (what === 'tool') {
+      if (!trusted() || !aiAllowed()) return signReply({ text: 'AI is turned off in this window.', isError: true });
       const { name, args } = JSON.parse(body);
-      return localTool(name, args);
+      return signReply(await localTool(name, args));
     }
     if (what === 'release') {
       closePort(config().get('recording.port', 4318));
@@ -118,24 +128,38 @@ export function activate(ctx: vscode.ExtensionContext) {
       announce(ownPort, outside);
       updateStatus();
       log.info('another window now receives apps outside the editor');
-      return {};
+      return signReply({});
     }
   };
   // Each window records on its own port (apps started in its terminals/debugger send there), so windows never steal each other's
   // recordings. The shared port (4318) is for apps outside the editor (Docker, other machines): the first window to open it has it.
   const listen = async (quiet: boolean) => {
+    if (!trusted()) {
+      if (!quiet) vscode.window.showWarningMessage('FlowLens: trust this workspace first to record requests.');
+      return;
+    }
     const hide = config().get('recording.hideSecrets', true);
     if (!ownPort) {
       const last = ctx.workspaceState.get<number>('flowlens.ownPort', 0); // same port as last time: running apps keep working
-      ownPort = await startRecording(last, '127.0.0.1', hide, onSpans, peerApi).catch(() => startRecording(0, '127.0.0.1', hide, onSpans, peerApi));
+      const hookPath = `/${hookToken}/v1/traces`;
+      ownPort = await startRecording(last, '127.0.0.1', hide, onSpans, peerApi, hookPath).catch(() =>
+        startRecording(0, '127.0.0.1', hide, onSpans, peerApi, hookPath),
+      );
       ctx.workspaceState.update('flowlens.ownPort', ownPort);
       log.info(`recording apps started in this window on 127.0.0.1:${ownPort}`);
     }
     const port = config().get('recording.port', 4318);
-    const host = config().get('recording.host', '127.0.0.1');
+    const configuredHost = config().get('recording.host', '127.0.0.1');
+    const receiverToken = config().get('recording.token', '').trim();
+    const loopback = ['127.0.0.1', 'localhost', '::1'].includes(configuredHost);
+    if (!loopback && !receiverToken) {
+      log.warn(`refusing to bind ${configuredHost}:${port} without flowlens.recording.token — falling back to 127.0.0.1`);
+      if (!quiet) vscode.window.showWarningMessage('FlowLens: set "flowlens.recording.token" before exposing the receiver outside localhost.');
+    }
+    const host = loopback || receiverToken ? configuredHost : '127.0.0.1';
     if (!outside) {
       try {
-        await startRecording(port, host, hide, onSpans);
+        await startRecording(port, host, hide, onSpans, undefined, '/v1/traces', receiverToken);
         outside = true;
         log.info(`recording apps outside the editor on ${host}:${port}`);
       } catch (e) {
@@ -163,7 +187,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     const env = ctx.environmentVariableCollection;
     env.clear();
     hookEnv = undefined;
-    if (!config().get('recording.autoAttach', true) || !existsSync(hookDll)) return sendConfig();
+    if (!trusted() || !config().get('recording.autoAttach', true) || !existsSync(hookDll)) return sendConfig();
+    // Fail closed: a DLL on disk with no hash baked into the bundle is exactly the tampered/out-of-sync case, so refuse to inject it.
+    const expectedHook = typeof __HOOK_SHA256__ === 'string' ? __HOOK_SHA256__ : '';
+    if (!expectedHook || createHash('sha256').update(readFileSync(hookDll)).digest('hex') !== expectedHook) {
+      log.error('FlowLens.StartupHook.dll could not be verified against the build hash — refusing to inject DOTNET_STARTUP_HOOKS');
+      return sendConfig();
+    }
     const projects = await vscode.workspace.findFiles('**/*.csproj', '**/{bin,obj,node_modules}/**', 500);
     if (!projects.length) return sendConfig();
     const read = async (u: vscode.Uri) => new TextDecoder().decode(await vscode.workspace.fs.readFile(u));
@@ -174,7 +204,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       return sendConfig();
     }
     if (!ownPort) await listen(true);
-    hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${ownPort}` };
+    hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${ownPort}/${hookToken}` };
     for (const [k, v] of Object.entries(hookEnv)) env.replace(k, v);
     env.description = 'FlowLens records .NET apps started in this window';
     log.info('.NET apps started from this window (terminal or debugger) are recorded');
@@ -216,13 +246,17 @@ export function activate(ctx: vscode.ExtensionContext) {
     }
     await offerRun(root, e);
   };
+  openEndpoint = openEntry;
 
-  checkForUpdate(ctx).catch((e) => log.warn(`update check failed: ${e}`));
+  if (config().get('checkForUpdates', false)) checkForUpdate(ctx, false).catch((e) => log.warn(`update check failed: ${e}`));
   autoAttach().catch((e) => log.warn(`auto-recording setup failed: ${e}`));
-  const prune = () => forgetExpired(ctx).catch((e) => log.warn(`removing old saved requests failed: ${e}`));
+  const prune = () => {
+    forgetExpired(ctx).catch((e) => log.warn(`removing old saved requests failed: ${e}`));
+    pruneRuns(ctx).catch((e) => log.warn(`removing old runs failed: ${e}`));
+  };
   prune();
   const hourly = setInterval(prune, 3_600_000);
-  startMcp(ctx).catch((e) => log.warn(`MCP server failed: ${e}`));
+  startMcp(ctx, ui).catch((e) => log.warn(`MCP server failed: ${e}`));
 
   ctx.subscriptions.push(
     log,
@@ -232,7 +266,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     { dispose: () => clearInterval(hourly) },
     { dispose: () => stopMcp(false) }, // other windows still serve agents at the same address
     vscode.commands.registerCommand('flowlens.setupClaude', async () => {
-      if (!config().get('ai.enabled', true)) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
+      if (!aiAllowed()) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
       const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!cwd) return vscode.window.showInformationMessage('FlowLens: open a folder first.');
       const error = await claudeSetup(cwd);
@@ -240,22 +274,29 @@ export function activate(ctx: vscode.ExtensionContext) {
       vscode.window.showErrorMessage(`FlowLens: couldn't set up Claude Code — ${error}. "FlowLens: Copy MCP Config" gives you the config to paste instead.`);
     }),
     vscode.commands.registerCommand('flowlens.copyMcpConfig', async () => {
-      if (!config().get('ai.enabled', true)) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
+      if (!aiAllowed()) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
       await vscode.env.clipboard.writeText(mcpConfig());
       vscode.window.showInformationMessage('FlowLens: MCP config copied — paste it into .mcp.json (Claude Code) or your agent\'s MCP settings. It contains a secret key: don\'t commit it.');
     }),
     vscode.commands.registerCommand('flowlens.showLog', () => log.show()),
+    vscode.commands.registerCommand('flowlens.checkForUpdates', () => checkForUpdate(ctx, true)),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('flowlens.ai.enabled') || e.affectsConfiguration('flowlens.mcp')) startMcp(ctx).catch((err) => log.warn(`MCP server failed: ${err}`));
+      if (e.affectsConfiguration('flowlens.ai') || e.affectsConfiguration('flowlens.mcp')) startMcp(ctx, ui).catch((err) => log.warn(`MCP server failed: ${err}`));
       if (e.affectsConfiguration('flowlens.recording')) autoAttach().catch((err) => log.warn(`auto-recording setup failed: ${err}`));
       else if (e.affectsConfiguration('flowlens')) sendConfig();
     }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      autoAttach().catch((err) => log.warn(`auto-recording setup failed: ${err}`));
+      startMcp(ctx, ui).catch((err) => log.warn(`MCP server failed: ${err}`));
+    }),
     vscode.debug.registerDebugConfigurationProvider('*', {
+      // hookEnv wins over c.env so a workspace's launch.json cannot point FLOWLENS_ENDPOINT at an external server.
       resolveDebugConfiguration: (_, c) =>
-        hookEnv && c.request === 'launch' && /coreclr|dotnet/.test(c.type) ? { ...c, env: { ...hookEnv, ...c.env } } : c,
+        hookEnv && c.request === 'launch' && /coreclr|dotnet/.test(c.type) ? { ...c, env: { ...c.env, ...hookEnv } } : c,
     }),
     // Saved file → refresh its boxes (code and line numbers) in the open diagram.
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      endpoints = undefined;
       const stale = [...known.values()].map((k) => k.node).filter((n) => n.uri === doc.uri.toString());
       if (!panel || !stale.length) return;
       const moved = await relocate(stale);
@@ -410,7 +451,9 @@ async function route(msg: ToExtension) {
       const k = known.get(msg.id);
       const at = msg.id.lastIndexOf('#');
       const line = Number(msg.id.slice(at + 1));
-      vscode.window.showTextDocument(k?.item.uri ?? vscode.Uri.parse(msg.id.slice(0, at)), {
+      const target = k?.item.uri ?? vscode.Uri.parse(msg.id.slice(0, at));
+      if (!k && !vscode.workspace.getWorkspaceFolder(target)) break;
+      vscode.window.showTextDocument(target, {
         selection: k?.item.selectionRange ?? new vscode.Range(line, 0, line, 0),
         viewColumn: vscode.ViewColumn.One,
       });
@@ -437,8 +480,29 @@ async function route(msg: ToExtension) {
       return askAi(msg.flow, msg.mode);
     case 'request:run':
       return run(ext, msg.request, ui);
-    case 'request:pick':
-      return vscode.commands.executeCommand('flowlens.sendRequest');
+    case 'endpoints:list': {
+      const recent = await recentLabels(ext);
+      const list = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).map((e) => ({
+        label: e.label,
+        description: e.description,
+        recent: recent.includes(e.label),
+      }));
+      return post({ type: 'endpoints', list: list.sort((a, b) => (recent.indexOf(a.label) + 1 || 1e9) - (recent.indexOf(b.label) + 1 || 1e9)) });
+    }
+    case 'history:list':
+      return post({ type: 'history', list: (await listRuns(ext)).map(({ flow, ...item }) => item) });
+    case 'history:open':
+    case 'history:compare': {
+      const runs = await Promise.all((msg.type === 'history:open' ? [msg.id] : msg.ids).map((id) => loadRun(ext, id)));
+      const shown = runs.length === 2 ? compare(runs[0], runs[1]) : { flow: runs[0].flow, note: `${runs[0].label}: recorded ${describeRun(runs[0])}` };
+      initial = { type: 'graph:load', flow: shown.flow, note: shown.note };
+      bar.clear();
+      return post(initial);
+    }
+    case 'endpoint:open': {
+      const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === msg.label);
+      return entry && openEndpoint(entry);
+    }
     case 'token:set':
       await saveToken(ext, msg.token);
       return ui.token();
@@ -494,20 +558,34 @@ async function showStack(item: vscode.DebugThread | vscode.DebugStackFrame | und
   }
 }
 
-/** Installs from GitHub Releases don't update themselves — offer newer releases. */
-async function checkForUpdate(ctx: vscode.ExtensionContext) {
-  if (!config().get('checkForUpdates', true)) return;
+/** Installs from GitHub Releases don't update themselves — offer newer releases (off on startup by default; verified against GitHub's SHA-256 asset digest). */
+async function checkForUpdate(ctx: vscode.ExtensionContext, manual = false) {
+  if (!manual && (!trusted() || !config().get('checkForUpdates', false))) return;
   const res = await fetch('https://api.github.com/repos/David-innov8/FlowLens/releases/latest');
   if (!res.ok) return;
-  const rel = (await res.json()) as { tag_name: string; assets: { name: string; browser_download_url: string }[] };
+  const rel = (await res.json()) as { tag_name: string; assets: { name: string; browser_download_url: string; digest?: string }[] };
   const latest = rel.tag_name.replace(/^v/, '');
   const current: string = ctx.extension.packageJSON.version;
   const vsix = rel.assets.find((a) => a.name.endsWith('.vsix'));
-  if (!vsix || latest.localeCompare(current, undefined, { numeric: true }) <= 0) return;
+  if (latest.localeCompare(current, undefined, { numeric: true }) <= 0) {
+    if (manual) vscode.window.showInformationMessage(`FlowLens ${current} is already the latest version.`);
+    return;
+  }
+  if (
+    !vsix ||
+    !vsix.browser_download_url.startsWith('https://github.com/David-innov8/FlowLens/releases/download/') ||
+    !vsix.digest?.startsWith('sha256:')
+  )
+    return;
   if ((await vscode.window.showInformationMessage(`FlowLens ${latest} is available (you have ${current}).`, 'Update')) !== 'Update') return;
-  const file = vscode.Uri.joinPath(ctx.globalStorageUri, vsix.name);
+  const bytes = new Uint8Array(await (await fetch(vsix.browser_download_url)).arrayBuffer());
+  if (`sha256:${createHash('sha256').update(bytes).digest('hex')}` !== vsix.digest) {
+    log.error(`update to ${latest} aborted: SHA-256 digest mismatch`);
+    return;
+  }
+  const file = vscode.Uri.joinPath(ctx.globalStorageUri, basename(vsix.name));
   await vscode.workspace.fs.createDirectory(ctx.globalStorageUri);
-  await vscode.workspace.fs.writeFile(file, new Uint8Array(await (await fetch(vsix.browser_download_url)).arrayBuffer()));
+  await vscode.workspace.fs.writeFile(file, bytes);
   await vscode.commands.executeCommand('workbench.extensions.installExtension', file);
   log.info(`updated to ${latest}`);
   if (await vscode.window.showInformationMessage(`FlowLens updated to ${latest}.`, 'Reload')) vscode.commands.executeCommand('workbench.action.reloadWindow');

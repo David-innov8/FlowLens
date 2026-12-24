@@ -1,8 +1,9 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import { resolveEntry, type EntryPoint } from './entrypoints';
+import { clearRuns, saveRun } from './history';
 import { log } from './log';
-import { traces } from './otlp';
+import { redactText, traces } from './otlp';
 import { inMemoryTest, timings, traceFlow } from './recording';
 import type { RunResult, SavedFlow, TestRequest, TokenState } from './types';
 import { pullSpans } from './windows';
@@ -30,13 +31,25 @@ async function cipherKey(ctx: vscode.ExtensionContext) {
   return Buffer.from(key, 'base64');
 }
 
-/** Saved requests are stored as AES-256-GCM (iv 12 + tag 16 + data, base64); entries older than keepRequestsHours are dropped. */
-async function storeSaved(ctx: vscode.ExtensionContext, saved: Saved) {
-  if (!Object.keys(saved).length) return ctx.workspaceState.update(SAVED, undefined);
+/** AES-256-GCM (iv 12 + tag 16 + ciphertext, base64) backed by a 256-bit key in the OS keychain. */
+export async function seal(ctx: vscode.ExtensionContext, value: unknown) {
   const iv = randomBytes(12);
   const c = createCipheriv('aes-256-gcm', await cipherKey(ctx), iv);
-  const data = Buffer.concat([c.update(JSON.stringify(saved)), c.final()]);
-  await ctx.workspaceState.update(SAVED, Buffer.concat([iv, c.getAuthTag(), data]).toString('base64'));
+  const data = Buffer.concat([c.update(JSON.stringify(value)), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), data]).toString('base64');
+}
+
+export async function unseal<T>(ctx: vscode.ExtensionContext, raw: string): Promise<T> {
+  const b = Buffer.from(raw, 'base64');
+  const d = createDecipheriv('aes-256-gcm', await cipherKey(ctx), b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString());
+}
+
+/** Saved requests are stored encrypted; entries older than keepRequestsHours are dropped. */
+async function storeSaved(ctx: vscode.ExtensionContext, saved: Saved) {
+  if (!Object.keys(saved).length) return ctx.workspaceState.update(SAVED, undefined);
+  await ctx.workspaceState.update(SAVED, await seal(ctx, saved));
 }
 
 async function loadSaved(ctx: vscode.ExtensionContext): Promise<Saved> {
@@ -44,10 +57,7 @@ async function loadSaved(ctx: vscode.ExtensionContext): Promise<Saved> {
   let saved: Saved = typeof raw === 'object' ? raw : {}; // before 0.3.4 this was plain text: encrypted below
   if (typeof raw === 'string') {
     try {
-      const b = Buffer.from(raw, 'base64');
-      const d = createDecipheriv('aes-256-gcm', await cipherKey(ctx), b.subarray(0, 12));
-      d.setAuthTag(b.subarray(12, 28));
-      saved = JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString());
+      saved = await unseal<Saved>(ctx, raw);
     } catch {
       log.warn('saved test requests could not be decrypted (key gone or data changed) — dropped');
     }
@@ -59,14 +69,24 @@ async function loadSaved(ctx: vscode.ExtensionContext): Promise<Saved> {
   return fresh;
 }
 
-async function getToken(ctx: vscode.ExtensionContext): Promise<string | undefined> {
+async function getToken(ctx: vscode.ExtensionContext, origin?: string): Promise<string | undefined> {
   const raw = await ctx.secrets.get(TOKEN);
   if (!raw) return;
-  if (!raw.startsWith('{')) return (await saveToken(ctx, raw), raw); // before 0.3.4: its 24 h start now
-  const { token, savedAt } = JSON.parse(raw);
-  if (Date.now() - savedAt < keepMs()) return token;
-  await ctx.secrets.delete(TOKEN);
+  if (!raw.startsWith('{')) return (await saveToken(ctx, raw, origin), raw); // before 0.3.4: its 24 h start now
+  const { token, savedAt, origin: savedOrigin } = JSON.parse(raw);
+  if (Date.now() - savedAt >= keepMs()) {
+    await ctx.secrets.delete(TOKEN);
+    return;
+  }
+  if (origin && !savedOrigin) await ctx.secrets.store(TOKEN, JSON.stringify({ token, savedAt, origin })); // unbound: bound to the first app it is sent to
+  if (!origin || !savedOrigin || savedOrigin === origin) return token;
 }
+
+/** Endpoints run in the last keepRequestsHours, newest first. */
+export const recentLabels = async (ctx: vscode.ExtensionContext) =>
+  Object.entries(await loadSaved(ctx))
+    .sort(([, a], [, b]) => b.savedAt - a.savedAt)
+    .map(([label]) => label);
 
 /** Drops saved requests and the token once they are older than keepRequestsHours (run on load and hourly). */
 export const forgetExpired = async (ctx: vscode.ExtensionContext) => {
@@ -78,6 +98,7 @@ export async function forgetAll(ctx: vscode.ExtensionContext) {
   await ctx.workspaceState.update(SAVED, undefined);
   await ctx.workspaceState.update('flowlens.baseUrl', undefined);
   await ctx.secrets.delete(TOKEN);
+  await clearRuns(ctx);
   last = undefined;
   baselines.clear();
 }
@@ -138,7 +159,8 @@ async function guessBaseUrl() {
 }
 
 export const isHttp = (e: EntryPoint) => /^(GET|POST|PUT|DELETE|PATCH) \//.test(e.label);
-const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal|[\w-]+\.localhost)(:\d+)?(\/|$)/;
+const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(:\d+)?(\/|$)/;
+const authRoute = /(^|\/)(auth|login|sign[-_]?in|token|session|register|refresh)(\/|\?|$)/i;
 
 /** Run bar for a diagram that starts at an HTTP endpoint: what was sent last time (and its answer), else defaults (route values = 1, example body). */
 export async function targetFor(ctx: vscode.ExtensionContext, entry: EntryPoint): Promise<{ request: TestRequest; result?: RunResult } | undefined> {
@@ -166,9 +188,10 @@ export const tokenState = async (ctx: vscode.ExtensionContext, full = false) => 
   return { ...describeToken(token), full: full ? token : undefined };
 };
 
-export const saveToken = async (ctx: vscode.ExtensionContext, token: string) => {
+export const saveToken = async (ctx: vscode.ExtensionContext, token: string, origin?: string) => {
   token = token.trim().replace(/^Bearer\s+/i, '');
-  await (token ? ctx.secrets.store(TOKEN, JSON.stringify({ token, savedAt: Date.now() })) : ctx.secrets.delete(TOKEN));
+  const bound = origin ?? ctx.workspaceState.get<string>('flowlens.baseUrl');
+  await (token ? ctx.secrets.store(TOKEN, JSON.stringify({ token, savedAt: Date.now(), ...(bound && { origin: bound }) })) : ctx.secrets.delete(TOKEN));
 };
 
 /** Sends the last test request again and shows what got faster or slower. */
@@ -184,13 +207,16 @@ const failed = (summary: string): RunResult => ({ summary, ok: false, body: '', 
 
 /** Sends the request `times` times with its own trace ids, waits for the recordings, opens the averaged flow. */
 export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: RunUi) {
+  if (vscode.workspace.isTrusted === false) return ui.result(failed('FlowLens will not send requests in an untrusted folder.'));
   if (!local.test(req.url)) return ui.result(failed('FlowLens only sends test requests to your own machine (localhost).'));
-  ctx.workspaceState.update('flowlens.baseUrl', new URL(req.url).origin);
+  const origin = new URL(req.url).origin;
+  const logged = redactText(req.url.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?')); // the log is written to disk
+  ctx.workspaceState.update('flowlens.baseUrl', origin);
   last = req;
   if (!(await ui.record())) return ui.result(failed('Recording could not start — see Output → FlowLens.'));
   const ids: string[] = [];
   const statuses = new Map<number, number>();
-  let token = await getToken(ctx);
+  let token = await getToken(ctx, origin);
   const withToken = describeToken(token).preview;
   let error = '';
   let took = 0;
@@ -208,7 +234,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
         if (token) sent.authorization = `Bearer ${token}`;
         const t = Date.now();
         try {
-          const res = await fetch(req.url, { method: req.verb, headers: sent, body: req.body || undefined });
+          const res = await fetch(req.url, { method: req.verb, headers: sent, body: req.body || undefined, redirect: 'manual' });
           const text = await res.text();
           try {
             body = JSON.stringify(JSON.parse(text), null, 2).slice(0, 20000);
@@ -216,12 +242,12 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
             body = text.slice(0, 20000);
           }
           headers = [`${res.status} ${res.statusText}`, ...[...res.headers].map(([k, v]) => `${k}: ${v}`)].join('\n');
-          // A login endpoint answered with a JWT: keep it for the other endpoints.
-          const jwt = res.ok ? text.match(/"(?:access_?token|id_?token|token|jwt)"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"/i)?.[1] : undefined;
+          // A login/auth endpoint answered with a JWT: keep it for this origin's endpoints only.
+          const jwt = res.ok && authRoute.test(new URL(req.url).pathname) ? text.match(/"(?:access_?token|id_?token|token|jwt)"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"/i)?.[1] : undefined;
           if (jwt && jwt !== token) {
             token = jwt;
             grabbed = true;
-            await saveToken(ctx, jwt);
+            await saveToken(ctx, jwt, origin);
           }
           took += Date.now() - t;
           statuses.set(res.status, (statuses.get(res.status) ?? 0) + 1);
@@ -237,7 +263,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
 
   if (grabbed) ui.token();
   if (error) {
-    log.error(`test request ${req.verb} ${req.url} failed: ${error}`);
+    log.error(`test request ${req.verb} ${logged} failed: ${redactText(error)}`);
     ui.result(failed(`Couldn't reach ${new URL(req.url).origin} — is the app running? (${error})`));
     const choice = await vscode.window.showErrorMessage(
       `FlowLens: couldn't reach ${req.url} (${error}). Is the app running${req.url.startsWith('https') ? ' (try its http:// address)' : ''}? .NET apps can also run in memory, no server or login needed.`,
@@ -277,12 +303,13 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     recorded: runs.length > 0,
     needsToken,
   };
-  log.info(`test request ${req.verb} ${req.url}: ${result.summary}, ${runs.length} recorded`);
+  log.info(`test request ${req.verb} ${logged}: ${result.summary}, ${runs.length} recorded`);
   await storeSaved(ctx, { ...(await loadSaved(ctx)), [req.label]: { request: req, result, savedAt: Date.now() } });
   if (runs.length) {
     const flow = await traceFlow(runs, before);
     baselines.set(req.label, timings(flow));
     ui.show(flow, req);
+    await saveRun(ctx, req.label, runs, result.ok).catch((e) => log.warn(`saving the run to history failed: ${e}`));
   }
   ui.result(result);
 }

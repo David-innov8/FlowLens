@@ -28,6 +28,8 @@ export type RunResult = {
   recorded: boolean;
   needsToken?: boolean; // got 401/403
 };
+/** A recorded run kept in .flowlens/runs for before/after (no tokens or bodies). */
+export type HistoryItem = { id: string; label: string; at: number; ok: boolean; runs: number; ms: number; sql: number; commit?: string; changed?: boolean };
 export type TokenState = { preview?: string; exp?: number; full?: string }; // exp: ms since 1970; full only after "Show"
 
 export type CallEdge = {
@@ -54,7 +56,7 @@ export type SavedFlow = {
 
 export type ToWebview =
   | { type: 'graph:init'; node: MethodNode }
-  | { type: 'graph:load'; flow: SavedFlow }
+  | { type: 'graph:load'; flow: SavedFlow; note?: string } // note: e.g. before/after summary
   | { type: 'graph:add'; nodes: MethodNode[]; edges: CallEdge[] }
   | { type: 'breakpoints:update'; breakpoints: { uri: string; line: number }[] }
   | { type: 'debug:stack'; threads: ThreadStack[] } // first = focused thread
@@ -63,7 +65,9 @@ export type ToWebview =
   | { type: 'config'; ai: boolean; hide?: string[]; attach?: boolean } // hide: extra "Hide noise" patterns; attach: .NET apps started in the editor are recorded
   | { type: 'run:target'; request: TestRequest } // fills the Run bar
   | ({ type: 'run:result' } & RunResult)
-  | ({ type: 'token:state' } & TokenState);
+  | ({ type: 'token:state' } & TokenState)
+  | { type: 'endpoints'; list: { label: string; description: string; recent: boolean }[] } // for the endpoint search box
+  | { type: 'history'; list: HistoryItem[] };
 
 export type ToExtension =
   | { type: 'ready' }
@@ -75,7 +79,11 @@ export type ToExtension =
   | { type: 'flow:png'; dataUrl: string }
   | { type: 'flow:ai'; mode: 'explain' | 'ask'; flow: SavedFlow }
   | { type: 'request:run'; request: TestRequest }
-  | { type: 'request:pick' } // "▶ Run…" with nothing filled in yet
+  | { type: 'endpoints:list' }
+  | { type: 'endpoint:open'; label: string } // picked in the search box: its flow + Run bar
+  | { type: 'history:list' }
+  | { type: 'history:open'; id: string }
+  | { type: 'history:compare'; ids: [string, string] }
   | { type: 'token:set'; token: string } // "" = clear
   | { type: 'token:reveal' }
   | { type: 'copy'; text: string }

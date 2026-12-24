@@ -22,10 +22,18 @@ import dagre from '@dagrejs/dagre';
 import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
-import type { CallEdge, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
+import type { CallEdge, HistoryItem, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
 
-declare function acquireVsCodeApi(): { postMessage(msg: ToExtension): void };
-const vscode = acquireVsCodeApi();
+declare const acquireVsCodeApi: undefined | (() => { postMessage(msg: ToExtension): void });
+const hostBridge = window as unknown as {
+  chrome?: { webview?: { postMessage(m: unknown): void; addEventListener(t: string, f: (e: { data: unknown }) => void): void } };
+  flowlensSend?: (m: string) => void;
+};
+if (hostBridge.chrome?.webview) hostBridge.chrome.webview.addEventListener('message', (e) => window.postMessage(e.data, '*'));
+const vscode =
+  typeof acquireVsCodeApi === 'function'
+    ? acquireVsCodeApi()
+    : { postMessage: (m: ToExtension) => (hostBridge.chrome?.webview ? hostBridge.chrome.webview.postMessage(m) : hostBridge.flowlensSend?.(JSON.stringify(m))) };
 
 const WIDTH = 460;
 const LINE = 17;
@@ -261,6 +269,20 @@ function Flow() {
   const [showToken, setShowToken] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const awaiting = useRef(false); // a Run from this bar is in flight: open the response when it lands
+  const [endpointList, setEndpointList] = useState<{ label: string; description: string; recent: boolean }[]>();
+  const [pick, setPick] = useState<string>(); // endpoint search text; undefined = list closed
+  const [pickHit, setPickHit] = useState(0);
+  const pickInput = useRef<HTMLInputElement>(null);
+  const words = (pick ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  const picks = pick === undefined ? [] : (endpointList ?? []).filter((e) => words.every((w) => `${e.label} ${e.description}`.toLowerCase().includes(w))).slice(0, 80);
+  const [history, setHistory] = useState<HistoryItem[]>();
+  const [showHistory, setShowHistory] = useState(false);
+  const [ticked, setTicked] = useState<string[]>([]); // two runs to compare
+  const [note, setNote] = useState<string>(); // what the diagram shows, e.g. a before/after summary
+  const choose = (label: string) => {
+    vscode.postMessage({ type: 'endpoint:open', label });
+    pickInput.current?.blur();
+  };
   const [timeline, setTimeline] = useState<Step[]>([]);
   const [t, setT] = useState(0); // playback clock, ms into the request
   const [playing, setPlaying] = useState(false);
@@ -270,6 +292,17 @@ function Flow() {
   const hit = useRef(0);
   const pendingCenter = useRef<string | undefined>(undefined); // box to centre once it is laid out
   const flow = useReactFlow();
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        pickInput.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Re-render when the computer or the editor switches light/dark.
   useEffect(() => {
@@ -302,6 +335,7 @@ function Flow() {
     const onMessage = ({ data: m }: MessageEvent<ToWebview>) => {
       if (m.type === 'graph:init') {
         reset();
+        setNote(undefined);
         setRoot(m.node.id);
         setNodes({ [m.node.id]: m.node });
         setEdges({});
@@ -312,6 +346,7 @@ function Flow() {
         vscode.postMessage({ type: 'node:expand', id: m.node.id });
       } else if (m.type === 'graph:load') {
         reset();
+        setNote(m.note);
         setRoot(m.flow.root);
         setNodes(Object.fromEntries(m.flow.nodes.map((n) => [n.id, n])));
         setEdges(Object.fromEntries(m.flow.edges.map((e) => [`${e.from}->${e.to}`, e])));
@@ -336,6 +371,10 @@ function Flow() {
       } else if (m.type === 'run:target') {
         setTarget(m.request);
         setResult(undefined);
+      } else if (m.type === 'endpoints') {
+        setEndpointList(m.list);
+      } else if (m.type === 'history') {
+        setHistory(m.list);
       } else if (m.type === 'token:state') {
         setToken(m);
       } else if (m.type === 'run:result') {
@@ -388,7 +427,8 @@ function Flow() {
 
   // Visible = reachable from root (or a debug frame / middleware head) through expanded nodes.
   const layout = useMemo(() => {
-    const noise = [...NOISE, ...hide.flatMap((p) => { try { return [new RegExp(p)]; } catch { return []; } })]; // prettier-ignore
+    const safeRegex = (p: string) => p.length <= 120 && !/(\+|\*|\{\d+,?\d*\})\s*\)\s*(\+|\*|\?|\{)/.test(p);
+    const noise = [...NOISE, ...hide.filter(safeRegex).flatMap((p) => { try { return [new RegExp(p)]; } catch { return []; } })]; // prettier-ignore
     const noisy = (n: MethodNode) => noise.some((r) => r.test(short(n.name)) || r.test(`${n.detail.split('.').pop()}.${short(n.name)}`));
     const allowed = (id: string) =>
       !!nodes[id] &&
@@ -774,9 +814,106 @@ function Flow() {
                 }}
               />
               {q && <span>{matches.length}</span>}
-              <button className="primary" title="Pick an endpoint, call it on your running app and watch what happens" onClick={() => vscode.postMessage({ type: 'request:pick' })}>
-                ▶ Run…
-              </button>
+              <div className="picker">
+                <input
+                  ref={pickInput}
+                  className="search endpoint"
+                  placeholder={target ? `▶ ${target.label}` : '▶ Run an endpoint… (Ctrl+K)'}
+                  title="Pick an endpoint: its flow opens with the Run bar filled in (last body, saved token). Ctrl+K"
+                  value={pick ?? ''}
+                  onFocus={() => {
+                    setPick('');
+                    setPickHit(0);
+                    vscode.postMessage({ type: 'endpoints:list' });
+                  }}
+                  onBlur={() => setPick(undefined)}
+                  onChange={(e) => {
+                    setPick(e.target.value);
+                    setPickHit(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') setPickHit((h) => Math.min(h + 1, picks.length - 1));
+                    if (e.key === 'ArrowUp') setPickHit((h) => Math.max(h - 1, 0));
+                    if (e.key === 'Enter' && picks[pickHit]) choose(picks[pickHit].label);
+                    if (e.key === 'Escape') e.currentTarget.blur();
+                  }}
+                />
+                {pick !== undefined && (
+                  <div className="picker-list nowheel">
+                    {!endpointList && <div className="hint">Finding endpoints…</div>}
+                    {endpointList && !picks.length && <div className="hint">No endpoint matches “{pick}”</div>}
+                    {picks.map((e, i) => (
+                      <div
+                        key={e.label}
+                        ref={(el) => void (i === pickHit && el?.scrollIntoView({ block: 'nearest' }))}
+                        className={i === pickHit ? 'hit' : undefined}
+                        title={e.recent ? 'Run recently: opens with what you sent last time' : undefined}
+                        onMouseDown={(ev) => {
+                          ev.preventDefault(); // keep focus until chosen
+                          choose(e.label);
+                        }}
+                        onMouseEnter={() => setPickHit(i)}
+                      >
+                        {e.recent && '⏱ '}
+                        <b>{e.label}</b> <span className="hint">{e.description}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="picker">
+                <button
+                  title="Saved runs (encrypted, 30 days): replay one, or tick two to compare before/after"
+                  onClick={() => {
+                    if (!showHistory) vscode.postMessage({ type: 'history:list' });
+                    setShowHistory(!showHistory);
+                    setTicked([]);
+                  }}
+                >
+                  History
+                </button>
+                {showHistory && (
+                  <div className="picker-list history nowheel">
+                    <div className="hint">
+                      {ticked.length === 2 ? (
+                        <button
+                          className="primary"
+                          onClick={() => {
+                            vscode.postMessage({ type: 'history:compare', ids: [ticked[0], ticked[1]] });
+                            setShowHistory(false);
+                          }}
+                        >
+                          Compare before → after
+                        </button>
+                      ) : (
+                        'Click a run to replay it · tick two to compare'
+                      )}
+                    </div>
+                    {!history && <div className="hint">Loading…</div>}
+                    {history?.length === 0 && <div className="hint">No saved runs yet — ▶ Run an endpoint first.</div>}
+                    {history?.map((r) => (
+                      <div
+                        key={r.id}
+                        onClick={() => {
+                          vscode.postMessage({ type: 'history:open', id: r.id });
+                          setShowHistory(false);
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={ticked.includes(r.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setTicked(e.target.checked ? [...ticked.slice(-1), r.id] : ticked.filter((t) => t !== r.id))}
+                        />{' '}
+                        <b>{r.label}</b>{' '}
+                        <span className={r.ok ? 'hint' : 'bad'}>
+                          {new Date(r.at).toLocaleString()} · {r.ms} ms · {r.sql} SQL{r.commit ? ` · ${r.commit}${r.changed ? '*' : ''}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               <label title="List of every call, as a tree">
                 <input type="checkbox" checked={showTree} onChange={(e) => setShowTree(e.target.checked)} /> Tree
               </label>
@@ -835,6 +972,7 @@ function Flow() {
                 {THEMES[theme][0]}
               </button>
             </div>
+            {note && <div className="row hint">📊 {note}</div>}
             {target && (
               <div className="row">
                 <select value={target.verb} onChange={(e) => setTarget({ ...target, verb: e.target.value })}>
@@ -1027,7 +1165,7 @@ function Flow() {
                 ⏭
               </button>
               <select value={speed} title="Speed" onChange={(e) => setSpeed(Number(e.target.value))}>
-                {[0.5, 1, 2].map((s) => (
+                {[0.1, 0.25, 0.5, 1, 2].map((s) => (
                   <option key={s} value={s}>
                     {s}×
                   </option>

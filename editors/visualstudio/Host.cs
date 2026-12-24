@@ -36,6 +36,12 @@ static class Host
     static void Status(string text) => Dte.StatusBar.Text = "FlowLens: " + text;
     static string UriOf(string path) => new Uri(path).AbsoluteUri;
     static string Dir => Path.GetDirectoryName(Dte.Solution.FullName) ?? Environment.CurrentDirectory;
+    static bool InSolution(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetFullPath(Dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || Ws.CurrentSolution.GetDocumentIdsWithFilePath(full).Any();
+    }
 
     public static void Start()
     {
@@ -87,12 +93,15 @@ static class Host
                 case "node:open":
                     var id = (string)m["id"]!;
                     var at = id.LastIndexOf('#');
-                    if (id.StartsWith("meta:") || at < 0) break;
-                    Dte.ItemOperations.OpenFile(new Uri(id.Substring(0, at)).LocalPath);
+                    if (id.StartsWith("meta:") || at <= 0) break;
+                    var targetPath = new Uri(id.Substring(0, at)).LocalPath;
+                    if (!InSolution(targetPath)) break;
+                    Dte.ItemOperations.OpenFile(targetPath);
                     ((Env.TextSelection)Dte.ActiveDocument.Selection).GotoLine(int.Parse(id.Substring(at + 1)) + 1);
                     break;
                 case "breakpoint:toggle":
                     var path = new Uri((string)m["uri"]!).LocalPath;
+                    if (!InSolution(path)) break;
                     var line = (int)m["line"]!;
                     var hits = FileBreakpoints().Where(b => string.Equals(b.File, path, StringComparison.OrdinalIgnoreCase) && b.FileLine == line + 1).ToList();
                     if (hits.Count > 0) hits.ForEach(b => b.Delete());
@@ -354,7 +363,12 @@ static class Host
     {
         var dialog = new OpenFileDialog { InitialDirectory = Dir, Filter = "FlowLens|*.json" };
         if (dialog.ShowDialog() != true) return null;
-        var flow = MapUris(JObject.Parse(File.ReadAllText(dialog.FileName)), p => UriOf(Path.Combine(Dir, p)));
+        var flow = MapUris(JObject.Parse(File.ReadAllText(dialog.FileName)), p =>
+        {
+            if (Path.IsPathRooted(p)) return "";
+            var full = Path.GetFullPath(Path.Combine(Dir, p));
+            return InSolution(full) ? UriOf(full) : "";
+        });
         return new JObject { ["type"] = "graph:load", ["flow"] = flow };
     }
 
@@ -382,6 +396,7 @@ static class Host
         var question = mode == "explain"
             ? "Explain this flow step by step: what happens from the first method to the last, and why. Point out anything risky or surprising."
             : "";
+        if (MessageBox.Show("Copy the diagram and method code to your clipboard?", "FlowLens", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
         Clipboard.SetText(string.Join("\n\n", new[]
         {
             "You are helping a developer understand how a request flows through their code.",

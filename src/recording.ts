@@ -20,7 +20,7 @@ async function spanMethod(s: Span, entries: () => Promise<EntryPoint[]>, foreign
   if (qualified) {
     const fn = qualified.split('.').pop()!;
     const owner = String(a['code.namespace'] ?? qualified.split('.').slice(0, -1).join('.')).split('.').pop() ?? '';
-    const named = new RegExp(`(^|[.\\s)])${fn}(\\(|$)`);
+    const named = new RegExp(`(^|[.\\s)])${fn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\(|$)`);
     const symbols = (await vscode.commands.executeCommand<vscode.SymbolInformation[]>('vscode.executeWorkspaceSymbolProvider', fn)) ?? [];
     const matches = symbols.filter(
       (sym) => methodKinds.includes(sym.kind) && named.test(sym.name) && (!uri || sym.location.uri.toString() === uri.toString()),
@@ -46,7 +46,7 @@ const sqlName = (sql: string) => {
   return verb && (table ? `${verb} ${table}` : verb);
 };
 
-const isSql = (s: Span) => !!(s.attrs['db.query.text'] ?? s.attrs['db.statement']);
+export const isSql = (s: Span) => !!(s.attrs['db.query.text'] ?? s.attrs['db.statement']);
 const outgoingHttp = (s: Span) => s.attrs['url.full'] !== undefined || (s.attrs['http.url'] !== undefined && s.attrs['http.route'] === undefined);
 
 /**

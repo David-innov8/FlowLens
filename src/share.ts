@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { relocate } from './graph';
 import { log } from './log';
+import { aiAllowed } from './mcp';
 import type { MethodNode, SavedFlow } from './types';
 
 const workspaceRoot = () => vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -41,9 +42,10 @@ export async function loadFlow() {
   const folders = vscode.workspace.workspaceFolders ?? [];
   const base = workspaceRoot() ?? vscode.Uri.joinPath(file, '..');
   const flow = mapUris(saved, (p) => {
-    if (path.isAbsolute(p)) return vscode.Uri.file(p).toString();
+    if (path.isAbsolute(p)) return '';
     const hit = folders.find((f) => p.startsWith(`${f.name}/`));
-    return (hit ? vscode.Uri.joinPath(hit.uri, p.slice(hit.name.length + 1)) : vscode.Uri.joinPath(base, p)).toString();
+    const target = hit ? vscode.Uri.joinPath(hit.uri, p.slice(hit.name.length + 1)) : vscode.Uri.joinPath(base, p);
+    return vscode.workspace.getWorkspaceFolder(target) ? target.toString() : '';
   });
   // Code may have moved since saving: find each method again by name, then rebuild ids from the new lines.
   const found = new Map((await relocate(flow.nodes)).map((m) => [m.from, m.node]));
@@ -80,7 +82,7 @@ export async function savePng(dataUrl: string) {
 }
 
 export async function askAi(flow: SavedFlow, mode: 'explain' | 'ask') {
-  if (!vscode.workspace.getConfiguration('flowlens').get('ai.enabled', true)) {
+  if (!aiAllowed()) {
     vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so no code is sent anywhere.');
     return;
   }
@@ -103,12 +105,16 @@ export async function askAi(flow: SavedFlow, mode: 'explain' | 'ask') {
 
   const [model] = await vscode.lm.selectChatModels();
   if (!model) {
-    await vscode.env.clipboard.writeText(prompt);
-    vscode.window.showInformationMessage(
-      'FlowLens: this editor gives extensions no AI model. The prompt (diagram + code) is copied — paste it into your AI chat.',
+    const choice = await vscode.window.showInformationMessage(
+      'FlowLens: this editor gives extensions no AI model. Copy the diagram and method code to your clipboard?',
+      'Copy to clipboard',
     );
+    if (choice === 'Copy to clipboard') await vscode.env.clipboard.writeText(prompt);
     return;
   }
+  const methods = flow.nodes.filter((n) => n.code).length;
+  const send = `Send to ${model.name}`;
+  if ((await vscode.window.showWarningMessage(`FlowLens: send the diagram and the code of ${methods} method(s) to ${model.name} (${model.vendor})?`, { modal: true }, send)) !== send) return;
   try {
     const answer = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `FlowLens: asking ${model.name}…`, cancellable: true },

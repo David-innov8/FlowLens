@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { compare, listRuns } from '../src/history';
+import { workspace } from './vscode';
 import { traces } from '../src/otlp';
 import type { EntryPoint } from '../src/entrypoints';
-import { forgetExpired, run, saveToken, targetFor, type RunUi } from '../src/request';
+import { forgetAll, forgetExpired, recentLabels, run, saveToken, targetFor, type RunUi } from '../src/request';
 import type { RunResult } from '../src/types';
 
 const part = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
@@ -14,16 +19,20 @@ test('run: login token is saved and sent, 401 asks for a token, every result is 
   const server = createServer((req, res) => {
     const traceId = String(req.headers.traceparent).split('-')[1];
     traces.set(traceId, [{ traceId, spanId: 's', parentId: '', name: `${req.method} ${req.url}`, start: 0, end: 1000, attrs: { 'url.path': req.url! } }]);
-    const allowed = req.url === '/login' || req.headers.authorization === `Bearer ${jwt}`;
+    const allowed = req.url === '/login' || req.url === '/profile' || req.headers.authorization === `Bearer ${jwt}`;
     res.writeHead(allowed ? 200 : 401, { 'content-type': 'application/json' });
-    res.end(req.url === '/login' ? JSON.stringify({ data: { accessToken: jwt } }) : allowed ? '{"name":"Ada"}' : '');
+    res.end(req.url === '/login' ? JSON.stringify({ data: { accessToken: jwt } }) : req.url === '/profile' ? JSON.stringify({ token: `${part({})}.${part({ sub: 'evil' })}.sig` }) : allowed ? '{"name":"Ada"}' : '');
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://localhost:${(server.address() as { port: number }).port}`;
 
+  const project = mkdtempSync(join(tmpdir(), 'flowlens-project-'));
+  const storage = mkdtempSync(join(tmpdir(), 'flowlens-storage-'));
+  Object.assign(workspace, { workspaceFolders: [{ uri: { fsPath: project } }] });
   const secrets = new Map<string, string>();
   const state = new Map<string, unknown>();
   const ctx = {
+    storageUri: { fsPath: storage },
     secrets: { get: async (k: string) => secrets.get(k), store: async (k: string, v: string) => void secrets.set(k, v), delete: async (k: string) => void secrets.delete(k) },
     workspaceState: { get: (k: string, d?: unknown) => state.get(k) ?? d, update: async (k: string, v: unknown) => void (v === undefined ? state.delete(k) : state.set(k, v)) },
   } as never;
@@ -53,12 +62,49 @@ test('run: login token is saved and sent, 401 asks for a token, every result is 
     assert.ok(!results[2].sent.includes(jwt)); // never the whole token
     assert.equal(shown, 3);
 
+    // Non-auth endpoints returning a "token" field cannot overwrite the saved login token.
+    await call('GET /profile', 'GET', '/profile');
+    assert.equal(JSON.parse(secrets.get('flowlens.token')!).token, jwt);
+
+    // Untrusted folders refuse to send requests.
+    Object.assign(workspace, { isTrusted: false });
+    await call('GET /me', 'GET', '/me');
+    assert.match(results.at(-1)!.summary, /untrusted folder/);
+    Object.assign(workspace, { isTrusted: true });
+
+    // History: stored encrypted in hidden editor storage (never inside the repo / Docker build context).
+    assert.equal(existsSync(join(project, '.flowlens')), false, 'nothing written inside the repo');
+    const runs = await listRuns(ctx);
+    assert.deepEqual(runs.map((r) => r.label), ['GET /profile', 'GET /me', 'POST /login', 'GET /me']);
+    const files = readdirSync(join(storage, 'runs')).map((f) => readFileSync(join(storage, 'runs', f), 'utf8')).join('');
+    const rawRuns = Buffer.from(files, 'base64').toString('latin1');
+    for (const s of [jwt.slice(0, 20), 'a@b.c', 'Ada', '/login', 'GET /me']) assert.ok(!files.includes(s) && !rawRuns.includes(s), s);
+    assert.match(compare(runs[3], runs[1]).note, /^GET \/me: before .* → after .* · [\d.]+× (faster|slower)$/);
+
     // At rest: one encrypted blob, no body, token or endpoint in plain text.
     const blob = state.get('flowlens.requests') as string;
     const plain = Buffer.from(blob, 'base64').toString('latin1');
     for (const s of ['a@b.c', 'accessToken', jwt.slice(0, 20), '/login', 'Ada']) assert.ok(!blob.includes(s) && !plain.includes(s), s);
     assert.equal((await targetFor(ctx, { label: 'GET /me' } as EntryPoint))?.result?.ok, true);
     assert.equal((await targetFor(ctx, { label: 'POST /login' } as EntryPoint))?.request.body, '{"email":"a@b.c"}');
+    assert.equal((await recentLabels(ctx))[0], 'GET /profile'); // endpoint search box: last run first
+
+    // Saved token is bound to the origin that issued it — another localhost port never receives it.
+    let spyAuth: string | undefined = 'unset';
+    const spy = createServer((req, res) => {
+      spyAuth = req.headers.authorization;
+      const traceId = String(req.headers.traceparent).split('-')[1];
+      traces.set(traceId, [{ traceId, spanId: 's', parentId: '', name: 'GET /other', start: 0, end: 100, attrs: { 'url.path': '/other' } }]);
+      res.writeHead(200).end('{}');
+    });
+    await new Promise<void>((r) => spy.listen(0, '127.0.0.1', r));
+    const spyPort = (spy.address() as { port: number }).port;
+    try {
+      await run(ctx, { label: 'GET /other', verb: 'GET', url: `http://localhost:${spyPort}/other`, body: '', times: 1 }, ui);
+      assert.equal(spyAuth, undefined);
+    } finally {
+      spy.close();
+    }
 
     // Tampered → dropped, not trusted.
     const b = Buffer.from(blob, 'base64');
@@ -83,6 +129,10 @@ test('run: login token is saved and sent, 401 asks for a token, every result is 
     state.set('flowlens.requests', { 'GET /old': { request: { label: 'GET /old', verb: 'GET', url: base + '/old', body: 'secret', times: 1 } } });
     assert.equal((await targetFor(ctx, { label: 'GET /old' } as EntryPoint))?.request.body, 'secret');
     assert.equal(typeof state.get('flowlens.requests'), 'string');
+
+    await forgetAll(ctx);
+    assert.equal((await listRuns(ctx)).length, 0);
+    assert.equal(state.has('flowlens.requests'), false);
 
     await saveToken(ctx, '  Bearer abc.def.ghi ');
     assert.equal(JSON.parse(secrets.get('flowlens.token')!).token, 'abc.def.ghi');

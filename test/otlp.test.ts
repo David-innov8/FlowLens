@@ -109,11 +109,89 @@ test('redact hides secrets but keeps the shape', () => {
 });
 
 test('redact hides emails and long numbers in paths and span names', () => {
-  const s = redact(span({ 'url.path': '/users/john.doe@mail.com/cards/4111111111111111', 'user.email': 'x@y.z', 'http.route': 'users/{email}' }, { name: 'GET /users/john.doe@mail.com' }));
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2lnbmF0dXJl';
+  const s = redact(
+    span(
+      {
+        'url.path': '/users/john.doe@mail.com/cards/4111111111111111',
+        'user.email': 'x@y.z',
+        'http.route': 'users/{email}',
+        'db.query.text': 'SELECT * FROM "Items" WHERE id = 550e8400-e29b-41d4-a716-446655440000 AND note = $$top-secret$$',
+      },
+      { name: 'GET /users/john.doe@mail.com', error: `Auth failed: Bearer ${jwt} password=Hunter2!` },
+    ),
+  );
   assert.equal(s.name, 'GET /users/{email}');
   assert.equal(s.attrs['url.path'], '/users/{email}/cards/{n}');
   assert.equal(s.attrs['user.email'], '[redacted]');
   assert.equal(s.attrs['http.route'], 'users/{email}');
+  assert.equal(s.attrs['db.query.text'], 'SELECT * FROM "Items" WHERE id = ? AND note = \'?\'');
+  assert.ok(!s.error!.includes(jwt) && !s.error!.includes('Hunter2!'), s.error);
+});
+
+test('redact hides credentials, JSON bodies, cards and SSNs (not just attribute names)', () => {
+  const s = redact(
+    span({
+      'graphql.document': 'mutation { login(email:"ada@x.io", password:"Hunter2!") { token } }',
+      'messaging.payload': '{"cardNumber":"4111-1111-1111-1111","ssn":"123-45-6789","password":"hunter2"}',
+      'db.connection_string': 'postgresql://admin:Hunter2@db.internal:5432/prod',
+      'http.request.header.x-custom-auth': 'abc123',
+    }),
+  );
+  assert.equal(s.attrs['graphql.document'], 'mutation { login(email:[redacted], password:[redacted]) { token } }');
+  assert.equal(s.attrs['messaging.payload'], '{"cardNumber":[redacted],"ssn":[redacted],"password":[redacted]}');
+  assert.ok(!String(s.attrs['db.connection_string']).includes('Hunter2'), String(s.attrs['db.connection_string']));
+  assert.equal(s.attrs['http.request.header.x-custom-auth'], '[redacted]');
+});
+
+test('redact/decoders never let a "__proto__" attribute reach Object.prototype', () => {
+  // An own "__proto__" property (as JSON.parse / Object.fromEntries can produce), not the literal's prototype setter.
+  const polluted = JSON.parse('{"__proto__":"pwned"}') as Span['attrs'];
+  for (const attrs of [
+    decodeJson(
+      JSON.stringify({
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId: 't',
+                    spanId: 's',
+                    name: 'n',
+                    startTimeUnixNano: '0',
+                    endTimeUnixNano: '0',
+                    attributes: [{ key: '__proto__', value: { stringValue: 'pwned' } }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    )[0].attrs,
+    redact(span(polluted)).attrs,
+  ]) {
+    assert.equal(({} as Record<string, unknown>).pwned, undefined, 'Object.prototype must stay clean');
+    assert.equal(Object.getPrototypeOf(attrs), Object.prototype);
+  }
+});
+
+test('receiver: blocks browser headers, enforces secret tracePath, authToken and span/zip-bomb caps', async () => {
+  const { gzipSync } = await import('node:zlib');
+  const port = await startRecording(0, '127.0.0.1', true, () => {}, undefined, '/s3cr3t/v1/traces', 'lan-token');
+  try {
+    assert.equal((await fetch(`http://127.0.0.1:${port}/s3cr3t/v1/traces`, { method: 'POST', headers: { origin: 'https://evil.com', authorization: 'Bearer lan-token' }, body: '{}' })).status, 403);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/s3cr3t/v1/traces`, { method: 'POST', headers: { 'sec-fetch-site': 'cross-site', authorization: 'Bearer lan-token' }, body: '{}' })).status, 403);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/s3cr3t/v1/traces`, { method: 'POST', body: '{}' })).status, 403); // missing lan-token
+    assert.equal((await fetch(`http://127.0.0.1:${port}/v1/traces`, { method: 'POST', headers: { authorization: 'Bearer lan-token' }, body: '{}' })).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/s3cr3t/v1/traces`, { method: 'POST', headers: { authorization: 'Bearer lan-token', 'content-type': 'application/json' }, body: '{}' })).status, 200);
+    const bomb = gzipSync(Buffer.alloc(11 * 1024 * 1024));
+    assert.equal((await fetch(`http://127.0.0.1:${port}/s3cr3t/v1/traces`, { method: 'POST', headers: { authorization: 'Bearer lan-token', 'content-encoding': 'gzip' }, body: bomb })).status, 400);
+    assert.throws(() => decodeJson(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: Array.from({ length: 5001 }, (_, i) => ({ traceId: 't', spanId: String(i), name: 'x', startTimeUnixNano: '0', endTimeUnixNano: '0' })) }] }] })), /too many spans/);
+  } finally {
+    stopRecording();
+  }
 });
 
 test('receiver: health checks cannot push out real requests', async () => {

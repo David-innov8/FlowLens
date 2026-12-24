@@ -191,7 +191,7 @@ Open tickets:
 
 ## Post-MVP 7 — Request DX (token, response)
 
-- No popups during a run: `▶ Run…` / Send Test Request only picks the endpoint and opens its diagram with the Run bar; inline minimal-API lambdas get a placeholder box so they can be run too.
+- No popups during a run: the toolbar's endpoint search box (Ctrl+K; filters by words, recently run first, list rebuilt after a save) or Send Test Request only picks the endpoint and opens its diagram with the Run bar; inline minimal-API lambdas get a placeholder box so they can be run too.
 - Token lives in the Run bar (`token:set` / `token:reveal` / `token:state`): preview + JWT expiry, Save token / Show / Copy / Clear. 401/403 → `needsToken` opens the field. Login responses with a JWT are saved automatically.
 - `RunResult` (summary incl. with/without token, pretty body ≤20 kB, headers, what was sent with the token shortened, recorded) → Response box off the root + side panel; saved per endpoint in `workspaceState` and restored with the Run bar.
 - No recording → still shows the response, plus a "Copy setup" hint instead of a warning popup.
@@ -276,9 +276,9 @@ Protects copies of the editor's files (backups, stolen disk, synced folders). No
 - Span attributes named like password, token, authorization, cookie, secret — always `[redacted]` in MCP answers, even when `flowlens.recording.hideSecrets` is off.
 - SQL parameter values, emails/long numbers in URLs.
 - Anything when `flowlens.ai.enabled` is false; anything without the secret URL.
-- Write actions: tools only read (no sending requests, no file changes).
+- File changes, or requests the user didn't allow: GET runs freely, POST/PUT/PATCH/DELETE need "Send" in an editor dialog every time (Post-MVP 11).
 
-Later: `flowlens_run(endpoint, times)` (localhost; POST/PUT/DELETE need a click in the editor) and `flowlens_compare` (before/after).
+The only body agents get: the error text of a 4xx answer to a request they sent themselves (so they can fix their body). Never successful answers.
 
 Verified in Cursor (0.3.5): `extension-flowlens` connects (no OAuth prompt).
 
@@ -294,6 +294,31 @@ Problem (seen on Twists): one fixed port (4318) for all windows. The first windo
 6. **Tests** — `test/windows.test.ts`: shared secret, peers list (not itself, closed windows removed), spans pulled and merged without duplicates; busy port → not recording; free port picked; peer paths. `test/mcp.test.ts`: two windows behind one address, per-project list, findings routed to the right window, errors from all windows.
 
 Not verified yet: several real Cursor windows (Twists + a middleware) end to end.
+
+## Post-MVP 11 — Agents test endpoints; history and before/after
+
+Goal: an agent writes test bodies, runs every endpoint, finds the slow parts, fixes them and proves it with a before/after.
+
+1. **History** (`src/history.ts`) — every recorded ▶ Run (Run bar or agent) is saved to the editor's hidden per-workspace `storageUri` (`runs/<ms>-<endpoint>.enc`, AES-256-GCM encrypted with the OS keychain key, outside the repo so `docker build` / git never copy it). Each file: endpoint, time, ok, runs, ms per request, SQL per request, git commit (+ "changed" when uncommitted changes), and the flow — boxes with **their code at that moment**, timings, playback timeline, SQL with values hidden. No tokens, headers or bodies. Deleted after `flowlens.keepRunsDays` (30), checked hourly.
+2. **History in the diagram** — `History` button: newest first; click = replay that run (its saved code, its timeline); tick two → `Compare before → after`: the newer flow with `(+/−ms)` on each box, `· new` on boxes that weren't there, and a line on top: "before … 412 ms, 23 SQL → after … 96 ms, 2 SQL · 4.3× faster · gone: SELECT Items".
+3. **Endpoint search** — toolbar `▶ Run an endpoint…` (Ctrl+K): every HTTP endpoint, recently run first; picking opens its flow with the Run bar (last body or an example; token kept).
+4. **MCP tools for testing**
+   - `flowlens_list_endpoints` — verb, route, file:line (the agent reads the request type there to write a body).
+   - `flowlens_run(endpoint, body?, path?, times?)` — same as ▶ Run: the user watches it in the editor, it is saved to history, FlowLens adds the token (login first: its token is kept). Not GET → modal "Send" every time. Returns status summary, recorded or not, and only the error text of 4xx answers.
+   - `flowlens_history(endpoint?)`, `flowlens_compare(endpoint, before?, after?)` — default: the endpoint's last two runs; total time, SQL count, boxes that changed most.
+5. **Playback speed** 0.1× / 0.25× / 0.5× / 1× / 2×.
+6. **Tests** — history saved without token/bodies, `.gitignore`, compare line (`test/request.test.ts`); tool list (`test/mcp.test.ts`).
+
+Later: a "Run all" button (the agent can already do it); keep runs from requests made in the app itself, not only ▶ Run.
+
+## Post-MVP 12 — Security Hardening
+
+Full threat list and fixes in [`SECURITY.md`](SECURITY.md):
+- **Workspace Trust** (`package.json`, `extension.ts`, `mcp.ts`, `request.ts`, `history.ts`): recording, `.NET` auto-attach, test requests, history and MCP stay off in untrusted folders; sensitive settings in `restrictedConfigurations`.
+- **Startup hook & debug config** (`extension.ts`, `StartupHook.cs`): `hookEnv` wins over `launch.json` `c.env`; hook refuses non-loopback hosts and posts to `/<secret>/v1/traces`.
+- **Agent SSRF & token scope** (`mcp.ts`, `request.ts`): `flowlens_run` locks `args.path` to the same origin and route pattern; `fetch` uses `redirect: 'manual'`; saved tokens bind to their issuing origin and only auto-capture from auth routes.
+- **Local servers & peers** (`otlp.ts`, `mcp.ts`, `windows.ts`): `Origin` / `Sec-Fetch-Site` rejected (`403`); 10 MB / 1 MB body caps + gzip `maxOutputLength`; signed `<pid>.json` (`0o600`), HMAC peer proofs (raw secret never sent to peer ports), 24 h secret rotation, `timingSafeEqual`.
+- **History, regex, shared flows & updater** (`history.ts`, `otlp.ts`, `recording.ts`, `share.ts`, `main.tsx`, `host.html`): git hooks disabled (`fsmonitor=false`, `hooksPath=/dev/null`); stronger `redact()` + always-redacted `0o600` history files; ReDoS guards; workspace-only paths; SHA-256 digest check on GitHub `.vsix` updates.
 
 ## Known MVP Limits
 
