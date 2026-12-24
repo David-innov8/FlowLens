@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { relocate } from './graph';
 import { log } from './log';
 import { aiAllowed } from './mcp';
+import { redactText } from './otlp';
 import type { MethodNode, SavedFlow } from './types';
 
 const workspaceRoot = () => vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -30,7 +31,20 @@ export async function saveFlow(flow: SavedFlow) {
   });
   if (!target) return;
   const multi = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
-  const portable = mapUris(flow, (u) => vscode.workspace.asRelativePath(vscode.Uri.parse(u), multi));
+  // Shared flows are meant to be committed to Git: scrub recorded runtime text even if hideSecrets was off.
+  const clean: SavedFlow = {
+    ...flow,
+    nodes: flow.nodes.map((n) => ({
+      ...n,
+      ...(n.error && { error: redactText(n.error) }),
+      ...(n.spanOnly && {
+        name: redactText(n.name),
+        code: redactText(n.code),
+        ...(n.warnings && { warnings: n.warnings.map(redactText) }),
+      }),
+    })),
+  };
+  const portable = mapUris(clean, (u) => vscode.workspace.asRelativePath(vscode.Uri.parse(u), multi));
   await vscode.workspace.fs.writeFile(target, Buffer.from(JSON.stringify(portable, null, 2)));
   vscode.window.showInformationMessage(`FlowLens: saved ${vscode.workspace.asRelativePath(target)}`);
 }
@@ -38,11 +52,22 @@ export async function saveFlow(flow: SavedFlow) {
 export async function loadFlow() {
   const [file] = (await vscode.window.showOpenDialog({ defaultUri: workspaceRoot(), filters: { FlowLens: ['json'] } })) ?? [];
   if (!file) return;
-  const saved = JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(file)).toString()) as SavedFlow;
+  const raw = await vscode.workspace.fs.readFile(file);
+  if (raw.byteLength > 10 * 1024 * 1024) {
+    vscode.window.showErrorMessage('FlowLens: saved flow file is too large (max 10 MB).');
+    return;
+  }
+  const saved = JSON.parse(Buffer.from(raw).toString()) as SavedFlow;
+  if (!saved || typeof saved.root !== 'string' || !Array.isArray(saved.nodes) || !Array.isArray(saved.edges)) {
+    vscode.window.showErrorMessage('FlowLens: invalid .flowlens.json file.');
+    return;
+  }
+  saved.expanded = Array.isArray(saved.expanded) ? saved.expanded : [];
+  saved.pinned = Array.isArray(saved.pinned) ? saved.pinned : [];
   const folders = vscode.workspace.workspaceFolders ?? [];
   const base = workspaceRoot() ?? vscode.Uri.joinPath(file, '..');
   const flow = mapUris(saved, (p) => {
-    if (path.isAbsolute(p)) return '';
+    if (!p || path.isAbsolute(p) || /:\/\/|\\|(?:^|\/)\.\.(?:\/|$)/.test(p)) return '';
     const hit = folders.find((f) => p.startsWith(`${f.name}/`));
     const target = hit ? vscode.Uri.joinPath(hit.uri, p.slice(hit.name.length + 1)) : vscode.Uri.joinPath(base, p);
     return vscode.workspace.getWorkspaceFolder(target) ? target.toString() : '';
@@ -76,14 +101,15 @@ export async function copyMermaid(flow: SavedFlow) {
 }
 
 export async function savePng(dataUrl: string) {
+  if (!dataUrl.startsWith('data:image/png;base64,')) return;
   const root = workspaceRoot();
   const target = await vscode.window.showSaveDialog({ defaultUri: root && vscode.Uri.joinPath(root, 'flow.png'), filters: { Image: ['png'] } });
-  if (target) await vscode.workspace.fs.writeFile(target, Buffer.from(dataUrl.split(',')[1], 'base64'));
+  if (target) await vscode.workspace.fs.writeFile(target, Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64'));
 }
 
 export async function askAi(flow: SavedFlow, mode: 'explain' | 'ask') {
-  if (!aiAllowed()) {
-    vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so no code is sent anywhere.');
+  if (vscode.workspace.isTrusted === false || !aiAllowed()) {
+    vscode.window.showInformationMessage('FlowLens: AI is turned off in this workspace, so no code is sent anywhere.');
     return;
   }
   const question =

@@ -58,12 +58,13 @@ export async function listRuns(ctx: vscode.ExtensionContext): Promise<SavedRun[]
 export async function loadRun(ctx: vscode.ExtensionContext, id: string): Promise<SavedRun> {
   const d = dir(ctx);
   if (!d) throw new Error('No workspace storage available.');
+  if (!/^[\w-]+$/.test(id)) throw new Error('Invalid run id.');
   return unseal<SavedRun>(ctx, await readFile(join(d, `${basename(id)}.enc`), 'utf8'));
 }
 
 export async function pruneRuns(ctx: vscode.ExtensionContext) {
   const d = dir(ctx);
-  const keep = vscode.workspace.getConfiguration('flowlens').get('keepRunsDays', 30) * 86_400_000;
+  const keep = Math.min(365, Math.max(1, Number(vscode.workspace.getConfiguration('flowlens').get('keepRunsDays', 30)) || 30)) * 86_400_000;
   for (const f of d ? await readdir(d).catch(() => [] as string[]) : []) {
     if (Date.now() - Number(f.split('-')[0]) > keep) await rm(join(d!, f), { force: true });
   }

@@ -35,13 +35,17 @@ static class Host
     static void Clear() => Post(new JObject { ["type"] = "debug:clear" });
     static void Status(string text) => Dte.StatusBar.Text = "FlowLens: " + text;
     static string UriOf(string path) => new Uri(path).AbsoluteUri;
-    static string Dir => Path.GetDirectoryName(Dte.Solution.FullName) ?? Environment.CurrentDirectory;
+    static string? SolutionDir => string.IsNullOrEmpty(Dte.Solution?.FullName) ? null : Path.GetDirectoryName(Dte.Solution.FullName);
+    static string Dir => SolutionDir ?? Environment.CurrentDirectory;
     static bool InSolution(string path)
     {
+        if (SolutionDir == null) return false;
         var full = Path.GetFullPath(path);
-        var root = Path.GetFullPath(Dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var root = Path.GetFullPath(SolutionDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || Ws.CurrentSolution.GetDocumentIdsWithFilePath(full).Any();
     }
+    static string? SafeFilePath(string rawUri) =>
+        Uri.TryCreate(rawUri, UriKind.Absolute, out var u) && u.IsFile && !u.IsUnc && InSolution(u.LocalPath) ? u.LocalPath : null;
 
     public static void Start()
     {
@@ -63,7 +67,13 @@ static class Host
         await view.EnsureCoreWebView2Async(await CoreWebView2Environment.CreateAsync(null, data));
         var core = view.CoreWebView2;
         core.SetVirtualHostNameToFolderMapping("flowlens.local", folder, CoreWebView2HostResourceAccessKind.Allow);
-        core.WebMessageReceived += (_, e) => _ = HandleAsync(JObject.Parse(e.WebMessageAsJson));
+        core.NavigationStarting += (_, e) => { if (!e.Uri.StartsWith("https://flowlens.local/", StringComparison.OrdinalIgnoreCase)) e.Cancel = true; };
+        core.NewWindowRequested += (_, e) => e.Handled = true;
+        core.WebMessageReceived += (_, e) =>
+        {
+            if (e.Source.StartsWith("https://flowlens.local/", StringComparison.OrdinalIgnoreCase))
+                _ = HandleAsync(JObject.Parse(e.WebMessageAsJson));
+        };
         core.Navigate("https://flowlens.local/host.html");
     }
 
@@ -94,14 +104,14 @@ static class Host
                     var id = (string)m["id"]!;
                     var at = id.LastIndexOf('#');
                     if (id.StartsWith("meta:") || at <= 0) break;
-                    var targetPath = new Uri(id.Substring(0, at)).LocalPath;
-                    if (!InSolution(targetPath)) break;
+                    var targetPath = SafeFilePath(id.Substring(0, at));
+                    if (targetPath == null) break;
                     Dte.ItemOperations.OpenFile(targetPath);
                     ((Env.TextSelection)Dte.ActiveDocument.Selection).GotoLine(int.Parse(id.Substring(at + 1)) + 1);
                     break;
                 case "breakpoint:toggle":
-                    var path = new Uri((string)m["uri"]!).LocalPath;
-                    if (!InSolution(path)) break;
+                    var path = SafeFilePath((string)m["uri"]!);
+                    if (path == null) break;
                     var line = (int)m["line"]!;
                     var hits = FileBreakpoints().Where(b => string.Equals(b.File, path, StringComparison.OrdinalIgnoreCase) && b.FileLine == line + 1).ToList();
                     if (hits.Count > 0) hits.ForEach(b => b.Delete());
@@ -117,8 +127,9 @@ static class Host
                     break;
                 case "flow:png":
                     var dataUrl = (string)m["dataUrl"]!;
+                    if (!dataUrl.StartsWith("data:image/png;base64,", StringComparison.Ordinal)) break;
                     var png = new SaveFileDialog { InitialDirectory = Dir, FileName = "flow.png", Filter = "Image|*.png" };
-                    if (png.ShowDialog() == true) File.WriteAllBytes(png.FileName, Convert.FromBase64String(dataUrl.Substring(dataUrl.IndexOf(',') + 1)));
+                    if (png.ShowDialog() == true) File.WriteAllBytes(png.FileName, Convert.FromBase64String(dataUrl.Substring("data:image/png;base64,".Length)));
                     break;
                 case "flow:ai":
                     AskAi((JObject)m["flow"]!, (string)m["mode"]!);
@@ -365,8 +376,8 @@ static class Host
         if (dialog.ShowDialog() != true) return null;
         var flow = MapUris(JObject.Parse(File.ReadAllText(dialog.FileName)), p =>
         {
-            if (Path.IsPathRooted(p)) return "";
-            var full = Path.GetFullPath(Path.Combine(Dir, p));
+            if (SolutionDir == null || string.IsNullOrEmpty(p) || Path.IsPathRooted(p) || p.Contains("://") || p.Contains("..")) return "";
+            var full = Path.GetFullPath(Path.Combine(SolutionDir, p));
             return InSolution(full) ? UriOf(full) : "";
         });
         return new JObject { ["type"] = "graph:load", ["flow"] = flow };

@@ -28,17 +28,25 @@ export function isRequest(spans: Span[]) {
   return server && !/(^|\/)(health\w*|healthz|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
 }
 
+const same = (a: string, b: string) => {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+};
+
 // Attribute names that hold secrets/personal data: the value is thrown away whole.
 const secretKey =
-  /pass(word|wd)?|secret|token|authorization|cookie|api[-_.]?key|credential|session|email|phone|bearer|jwt|private[-_.]?key|client[-_.]?secret|otp|passcode|ssn|social[-_.]?security|card[-_.]?number|iban|(^|[._-])auth([._-]|$)|^(enduser|user)\./i;
+  /pass(word|wd)?|secret|token|authorization|cookie|api[-_.]?key|credential|session|email|phone|bearer|jwt|private[-_.]?key|client[-_.]?secret|account[-_.]?key|shared[-_.]?access[-_.]?key|otp|passcode|ssn|social[-_.]?security|card[-_.]?number|iban|(^|[._-])auth([._-]|$)|^(enduser|user)\./i;
 // Key names whose *value* is scrubbed in place, so the shape of a JSON body/SQL/URL survives: password: "…" → password: "[redacted]".
 const SECRET_KV =
-  /((?:pass(?:word|wd)?|pwd|secret|token|api[-_.]?key|credential|session[-_.]?id|otp|passcode|cvv|ssn|card[-_.]?number|iban|account[-_.]?number|private[-_.]?key|client[-_.]?secret|email|auth)\s*["']?\s*[:=]\s*)(?!\?(?:[&#\s]|$))(?:'[^']*'|"[^"]*"|[^\s;,&?#)'"]+)/gi;
-// Emails, JWTs, auth headers, credentials in URLs, key=value secrets, card/SSN numbers and long numbers in paths, names and errors.
+  /((?:pass(?:word|wd)?|pwd|secret|token|api[-_.]?key|credential|session[-_.]?id|account[-_.]?key|shared[-_.]?access[-_.]?key|otp|passcode|cvv|ssn|card[-_.]?number|iban|account[-_.]?number|private[-_.]?key|client[-_.]?secret|email|auth)\s*["']?\s*[:=]\s*)(?!'?\?'?(?:[&#\s,)]|$))(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^\s;,&?#)'"]+)/gi;
+// Emails, JWTs, auth headers, credentials in URLs, cloud/API keys, PEM blocks, key=value secrets, card/SSN numbers and long numbers in paths, names and errors.
 export const redactText = (v: string) =>
   v
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[redacted-key]')
     .replace(/\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+\b/g, '[redacted]')
     .replace(/\b(bearer|basic)\s+[\w.~+/-]+=*/gi, '$1 [redacted]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[redacted]')
     // scheme://user:password@host → scheme://[redacted]@host (before the email rule, which would eat the password)
     .replace(/([a-z][\w+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[redacted]@')
     .replace(SECRET_KV, '$1[redacted]')
@@ -63,11 +71,14 @@ export function redact(s: Span): Span {
       setAttr(
         attrs,
         k,
-        v
-          .replace(/'(?:[^']|'')*'|\$\$[\s\S]*?\$\$/g, "'?'")
-          .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b0x[0-9a-f]{8,}\b|\b\d{4,}\b/gi, '?'),
+        redactText(
+          v
+            .replace(/'(?:[^'\\]|\\.|'')*'|(\$[A-Za-z_]\w*\$|\$\$)[\s\S]*?\1/g, "'?'")
+            .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b0x[0-9a-f]{8,}\b|\b\d{4,}\b/gi, '?'),
+        ),
       );
-    else if (/^(url\.(full|query|path)|http\.(url|target))$/.test(k)) setAttr(attrs, k, redactText(v.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?')));
+    else if (/^(url\.(full|query|path)|http\.(url|target))$/.test(k))
+      setAttr(attrs, k, redactText(v.replace(k === 'url.query' ? /(^|[?&])([^=&#]+)=[^&#]*/g : /([?&])([^=&#]+)=[^&#]*/g, '$1$2=?')));
     else setAttr(attrs, k, redactText(v));
   }
   return { ...s, name: redactText(s.name), attrs, ...(s.error && { error: redactText(s.error) }) };
@@ -200,24 +211,41 @@ type JsonSpan = {
 };
 type JsonRequest = { resourceSpans?: { resource?: { attributes?: JsonKV[] }; scopeSpans?: { spans?: JsonSpan[] }[] }[] };
 
-const jsonAttrs = (kvs: JsonKV[] = []) =>
-  Object.fromEntries(kvs.map(({ key, value: v }) => [key, v.stringValue ?? v.boolValue ?? Number(v.intValue ?? v.doubleValue ?? 0)]));
+const jsonAttrs = (kvs: JsonKV[] = []) => {
+  const attrs: Span['attrs'] = {};
+  for (const kv of kvs) {
+    if (!kv || typeof kv.key !== 'string') continue;
+    const v = kv.value ?? {};
+    setAttr(attrs, kv.key, v.stringValue ?? v.boolValue ?? Number(v.intValue ?? v.doubleValue ?? 0));
+  }
+  return attrs;
+};
+
+const safeMicros = (ns: string | number | undefined) => {
+  try {
+    return Number(BigInt(ns ?? 0) / 1000n);
+  } catch {
+    return 0;
+  }
+};
 
 export function decodeJson(text: string): Span[] {
   const spans = ((JSON.parse(text) as JsonRequest).resourceSpans ?? []).flatMap((rs) => {
     const resource = jsonAttrs(rs.resource?.attributes);
     return (rs.scopeSpans ?? []).flatMap((ss) =>
       (ss.spans ?? []).map((s): Span => {
-        const attrs = { ...resource, ...jsonAttrs(s.attributes) };
+        const attrs: Span['attrs'] = {};
+        for (const [k, v] of Object.entries(resource)) setAttr(attrs, k, v);
+        for (const [k, v] of Object.entries(jsonAttrs(s.attributes))) setAttr(attrs, k, v);
         const exception = jsonAttrs(s.events?.find((e) => e.name === 'exception')?.attributes)['exception.message'];
         const failed = s.status?.code === 2 || s.status?.code === 'STATUS_CODE_ERROR';
         return {
-          traceId: s.traceId,
-          spanId: s.spanId,
-          parentId: s.parentSpanId ?? '',
-          name: s.name,
-          start: Number(BigInt(s.startTimeUnixNano) / 1000n),
-          end: Number(BigInt(s.endTimeUnixNano) / 1000n),
+          traceId: String(s.traceId ?? ''),
+          spanId: String(s.spanId ?? ''),
+          parentId: String(s.parentSpanId ?? ''),
+          name: String(s.name ?? ''),
+          start: safeMicros(s.startTimeUnixNano),
+          end: safeMicros(s.endTimeUnixNano),
           attrs,
           ...(failed && { error: String(s.status?.message || exception || attrs['error.type'] || 'error') }),
         };
@@ -249,7 +277,7 @@ export function startRecording(
       if (req.headers.origin || req.headers['sec-fetch-site']) return res.writeHead(403).end();
       if (authToken) {
         const sent = String(req.headers['x-flowlens-token'] ?? req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
-        if (sent.length !== authToken.length || !timingSafeEqual(Buffer.from(sent), Buffer.from(authToken))) return res.writeHead(403).end();
+        if (!same(sent, authToken)) return res.writeHead(403).end();
       }
       const chunks: Buffer[] = [];
       let size = 0;
@@ -269,10 +297,7 @@ export function startRecording(
           return answer === undefined ? res.writeHead(404).end() : res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
         }
         const url = req.url ?? '';
-        const okTrace =
-          tracePath === '/v1/traces'
-            ? url.startsWith('/v1/traces')
-            : url.length === tracePath.length && timingSafeEqual(Buffer.from(url), Buffer.from(tracePath));
+        const okTrace = tracePath === '/v1/traces' ? url.startsWith('/v1/traces') : same(url, tracePath);
         if (tracePath !== '/v1/traces' && !okTrace) return res.writeHead(404).end();
         try {
           let body = Buffer.concat(chunks);
@@ -284,10 +309,10 @@ export function startRecording(
               if (!traces.has(s.traceId)) traces.set(s.traceId, []);
               const list = traces.get(s.traceId)!;
               // Same span from FlowLens's .NET hook and the app's own OpenTelemetry setup: keep one, with both attribute sets.
-              const same = list.find((x) => x.spanId === s.spanId);
-              if (same) {
-                Object.assign(same.attrs, span.attrs);
-                same.error ??= span.error;
+              const sameSpan = list.find((x) => x.spanId === s.spanId);
+              if (sameSpan) {
+                for (const [k, v] of Object.entries(span.attrs)) setAttr(sameSpan.attrs, k, v);
+                sameSpan.error ??= span.error;
               } else if (list.length < MAX_SPANS) list.push(span); // one trace id can't grow memory forever
             }
             evict();
@@ -295,11 +320,13 @@ export function startRecording(
           }
           res.writeHead(200, { 'content-type': json ? 'application/json' : 'application/x-protobuf' }).end(json ? '{}' : undefined);
         } catch (e) {
-          onChange(0, String(e));
-          res.writeHead(400).end(String(e));
+          onChange(0, redactText(String(e)));
+          res.writeHead(400).end('invalid OTLP payload');
         }
       });
     });
+    server.headersTimeout = 10_000;
+    server.requestTimeout = 30_000;
     server.once('error', reject);
     server.listen(port, host, () => {
       servers.push(server); // only once it really listens

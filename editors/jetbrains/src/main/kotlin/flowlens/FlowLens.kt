@@ -113,7 +113,7 @@ class Host(private val project: Project) : Disposable {
 
     private fun post(msg: Any) {
         val b = browser ?: return
-        b.cefBrowser.executeJavaScript("window.postMessage(${gson.toJson(msg)}, '*')", b.cefBrowser.url, 0)
+        b.cefBrowser.executeJavaScript("window.postMessage(${gson.toJson(msg)}, 'http://flowlens.local')", b.cefBrowser.url, 0)
     }
     private fun clear() = post(mapOf("type" to "debug:clear"))
     private fun status(text: String) = ui { StatusBar.Info.set("FlowLens: $text", project) }
@@ -173,8 +173,9 @@ class Host(private val project: Project) : Disposable {
                 post(mapOf("type" to "graph:add", "nodes" to nodes, "edges" to edges))
             }
             "node:open" -> ui {
-                val (uri, line) = m["id"].asString.split('#').let { it[0] to it[1].toInt() }
-                fileOf(uri)?.let { OpenFileDescriptor(project, it, line, 0).navigate(true) }
+                val id = m["id"].asString
+                val line = id.substringAfterLast('#', "").toIntOrNull() ?: return@ui
+                fileOf(id.substringBeforeLast('#'))?.let { OpenFileDescriptor(project, it, line, 0).navigate(true) }
             }
             "breakpoint:toggle" -> ui {
                 fileOf(m["uri"].asString)?.let { XDebuggerUtil.getInstance().toggleLineBreakpoint(project, it, m["line"].asInt) }
@@ -185,9 +186,11 @@ class Host(private val project: Project) : Disposable {
                 status("Mermaid diagram copied — paste it into a PR, issue or Markdown doc.")
             }
             "flow:png" -> ui {
+                val dataUrl = m["dataUrl"].asString
+                if (!dataUrl.startsWith("data:image/png;base64,")) return@ui
                 val target = FileChooserFactory.getInstance().createSaveFileDialog(FileSaverDescriptor("Export PNG", "", "png"), project)
                     .save(project.guessProjectDir(), "flow.png")
-                target?.file?.writeBytes(Base64.getDecoder().decode(m["dataUrl"].asString.substringAfter(',')))
+                target?.file?.writeBytes(Base64.getDecoder().decode(dataUrl.removePrefix("data:image/png;base64,")))
             }
             "flow:ai" -> askAi(gson.fromJson(m["flow"], SavedFlow::class.java), m["mode"].asString)
         }
@@ -367,7 +370,7 @@ class Host(private val project: Project) : Disposable {
         val flow = gson.fromJson(String(file.contentsToByteArray()), SavedFlow::class.java)
         interfaces.clear()
         show(mapOf("type" to "graph:load", "flow" to mapUris(flow) { p ->
-            if ("://" in p || p.startsWith("/") || p.contains("..") || Regex("^[A-Za-z]:").containsMatchIn(p)) ""
+            if ("://" in p || p.startsWith("/") || "\\" in p || ".." in p || "%2e" in p.lowercase() || Regex("^[A-Za-z]:").containsMatchIn(p)) ""
             else fileOf("${base.url}/$p")?.url ?: ""
         }))
     }

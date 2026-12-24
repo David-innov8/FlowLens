@@ -17,6 +17,12 @@ import { ask, peers, pullSpans, secret } from './windows';
 // Agents get timings, findings, file:line, method code and SQL with values hidden — never tokens, headers or saved/successful bodies
 // (only the error text of a 4xx answer, so they can fix the body they wrote). Anything but GET asks the user first.
 
+const same = (a: string, b: string) => {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+};
+
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 let server: Server | undefined;
 let registered: vscode.Disposable | undefined;
@@ -124,21 +130,30 @@ async function call(name: string, args: Record<string, string>) {
     if (!entry || !ext || !ui) throw new Error(`No endpoint "${args.endpoint}" in this project — see flowlens_list_endpoints.`);
     const { request } = (await targetFor(ext, entry))!;
     const body = args.body === undefined ? request.body : typeof args.body === 'string' ? args.body : JSON.stringify(args.body);
-    const req = { ...request, body, times: Math.min(50, Math.max(1, Number(args.times) || 1)) };
-    if (args.path) {
-      let decoded: string;
-      try {
-        decoded = decodeURIComponent(args.path);
-      } catch {
-        throw new Error('Invalid URL encoding in path.');
+    const req = { ...request, verb: request.verb.toUpperCase(), body, times: Math.min(50, Math.max(1, Math.trunc(Number(args.times) || 1))) };
+    const base = new URL(req.url);
+    const candidate = args.path ?? base.pathname + base.search;
+    let decoded = candidate;
+    try {
+      for (let i = 0; i < 3; i++) {
+        const nextDec = decodeURIComponent(decoded);
+        if (nextDec === decoded) break;
+        decoded = nextDec;
       }
-      const base = new URL(req.url);
-      const next = new URL(args.path, base);
-      const pattern = '^' + entry.label.split(' ')[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\\{[^}]+\\\}|:\\w+/g, '[^/?#\\\\]+') + '/?$';
-      if (next.origin !== base.origin || /(^|[\\/])\.\.([\\/]|$)|\\/.test(decoded) || !new RegExp(pattern, 'i').test(decodeURIComponent(next.pathname)))
-        throw new Error(`path "${args.path}" must stay on ${base.origin} and match ${entry.label}.`);
-      req.url = next.toString();
+    } catch {
+      throw new Error('Invalid URL encoding in path.');
     }
+    const next = new URL(candidate, base);
+    const pattern = '^' + entry.label.split(' ')[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\\{[^}]+\\\}|:\\w+/g, '[^/?#\\\\]+') + '/?$';
+    let nextPath = '';
+    try {
+      nextPath = decodeURIComponent(next.pathname);
+    } catch {
+      throw new Error('Invalid URL encoding in path.');
+    }
+    if (next.origin !== base.origin || /(^|[\\/])\.\.([\\/]|$)|\\|[\r\n\0]/.test(decoded) || !new RegExp(pattern, 'i').test(nextPath))
+      throw new Error(`path "${candidate}" must stay on ${base.origin} and match ${entry.label}.`);
+    req.url = next.toString();
     if (req.verb !== 'GET') {
       const ok = await vscode.window.showWarningMessage(
         `An AI agent wants to send ${req.verb} ${req.url}${req.times > 1 ? ` ${req.times}×` : ''}. This can change data in your app.`,
@@ -157,8 +172,9 @@ async function call(name: string, args: Record<string, string>) {
         done({ summary: e.message, ok: false, body: '', headers: '', sent: '', recorded: false }),
       ),
     );
+    const safeUrl = redactText(req.url.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?'));
     return [
-      `${req.verb} ${req.url}: ${r.summary}`,
+      `${req.verb} ${safeUrl}: ${r.summary}`,
       /^4\d\d/.test(r.headers) && `Error answer (shortened):\n${redactText(r.body.slice(0, 2000))}`,
       r.needsToken && 'Needs a token: run the login endpoint first (FlowLens keeps its token and sends it).',
       r.recorded
@@ -322,30 +338,41 @@ export async function startMcp(ctx: vscode.ExtensionContext, runUi?: RunUi) {
     registered = api.lm.registerMcpServerDefinitionProvider('flowlens', { provideMcpServerDefinitions: () => [new Def('FlowLens', vscode.Uri.parse(url()), {})] });
   }
   const listen = async () => {
-    const s = createServer(async (req, res) => {
-      if (req.headers.origin || req.headers['sec-fetch-site']) return res.writeHead(403).end();
-      // Wrong path → 404, never 401: on a 401 Cursor starts an OAuth login that FlowLens doesn't have.
-      const expected = `/mcp/${secret()}`;
-      if (!req.url || req.url.length !== expected.length || !timingSafeEqual(Buffer.from(req.url), Buffer.from(expected))) return res.writeHead(404).end();
-      if (req.method !== 'POST') return res.writeHead(405, { allow: 'POST' }).end();
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-        if (body.length > 1_048_576) return res.writeHead(413).end();
-      }
-      let msg: { id?: number | string; method: string; params?: Record<string, unknown> };
-      try {
-        msg = JSON.parse(body);
-      } catch {
-        return res.writeHead(400).end();
-      }
-      if (msg.id === undefined) return res.writeHead(202).end(); // notification
-      const reply = await answer(msg).then(
-        (result) => ({ jsonrpc: '2.0', id: msg.id, result }),
-        (e) => ({ jsonrpc: '2.0', id: msg.id, error: { code: e.code ?? -32603, message: String(e.message ?? e) } }),
-      );
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+    const s = createServer((req, res) => {
+      void (async () => {
+        if (req.headers.origin || req.headers['sec-fetch-site']) return res.writeHead(403).end();
+        // Wrong path → 404, never 401: on a 401 Cursor starts an OAuth login that FlowLens doesn't have.
+        if (!req.url || !same(req.url, `/mcp/${secret()}`)) return res.writeHead(404).end();
+        if (req.method !== 'POST') return res.writeHead(405, { allow: 'POST' }).end();
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if ((bytes += buf.length) > 1_048_576) {
+            res.writeHead(413).end();
+            req.destroy();
+            return;
+          }
+          chunks.push(buf);
+        }
+        let msg: { id?: number | string; method: string; params?: Record<string, unknown> };
+        try {
+          msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          return res.writeHead(400).end();
+        }
+        if (msg.id === undefined) return res.writeHead(202).end(); // notification
+        const reply = await answer(msg).then(
+          (result) => ({ jsonrpc: '2.0', id: msg.id, result }),
+          (e) => ({ jsonrpc: '2.0', id: msg.id, error: { code: e.code ?? -32603, message: String(e.message ?? e) } }),
+        );
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+      })().catch(() => {
+        if (!res.headersSent) res.writeHead(500).end();
+      });
     });
+    s.headersTimeout = 10_000;
+    s.requestTimeout = 30_000;
     try {
       await new Promise<void>((ok, fail) => s.once('error', fail).listen(port(), '127.0.0.1', ok));
     } catch (e) {
@@ -367,7 +394,12 @@ export async function startMcp(ctx: vscode.ExtensionContext, runUi?: RunUi) {
 export async function claudeSetup(cwd: string) {
   const file = process.env.CLAUDE_CONFIG_FILE ?? join(homedir(), '.claude.json');
   try {
-    const existing = await readFile(file, 'utf8').then((s) => JSON.parse(s), () => ({}));
+    let existing: Record<string, any> = {};
+    try {
+      existing = JSON.parse(await readFile(file, 'utf8'));
+    } catch (e) {
+      if ((e as { code?: string }).code !== 'ENOENT') throw new Error(`${file} is not valid JSON — refusing to overwrite it`);
+    }
     const projects = (existing.projects ??= {});
     const proj = (projects[cwd] ??= {});
     proj.mcpServers = { ...proj.mcpServers, flowlens: { type: 'http', url: url() } };

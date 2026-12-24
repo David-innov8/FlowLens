@@ -23,7 +23,7 @@ const KEY = 'flowlens.key'; // OS keychain: AES-256 key for SAVED
 const SAVED = 'flowlens.requests'; // workspace storage, encrypted: endpoint label → last request + result
 type Saved = Record<string, { request: TestRequest; result?: RunResult; savedAt: number }>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const keepMs = () => vscode.workspace.getConfiguration('flowlens').get('keepRequestsHours', 24) * 3_600_000;
+const keepMs = () => Math.min(720, Math.max(1, Number(vscode.workspace.getConfiguration('flowlens').get('keepRequestsHours', 24)) || 24)) * 3_600_000;
 
 async function cipherKey(ctx: vscode.ExtensionContext) {
   let key = await ctx.secrets.get(KEY);
@@ -98,7 +98,9 @@ export async function forgetAll(ctx: vscode.ExtensionContext) {
   await ctx.workspaceState.update(SAVED, undefined);
   await ctx.workspaceState.update('flowlens.baseUrl', undefined);
   await ctx.secrets.delete(TOKEN);
+  await ctx.secrets.delete(KEY);
   await clearRuns(ctx);
+  traces.clear();
   last = undefined;
   baselines.clear();
 }
@@ -159,7 +161,17 @@ async function guessBaseUrl() {
 }
 
 export const isHttp = (e: EntryPoint) => /^(GET|POST|PUT|DELETE|PATCH) \//.test(e.label);
-const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal)(:\d+)?(\/|$)/;
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', 'host.docker.internal']);
+const ALLOWED_VERBS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+const MAX_RES_BYTES = 2 * 1024 * 1024;
+const parseLocal = (raw: string) => {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password && LOCAL_HOSTS.has(u.hostname.toLowerCase()) ? u : undefined;
+  } catch {
+    return undefined;
+  }
+};
 const authRoute = /(^|\/)(auth|login|sign[-_]?in|token|session|register|refresh)(\/|\?|$)/i;
 
 /** Run bar for a diagram that starts at an HTTP endpoint: what was sent last time (and its answer), else defaults (route values = 1, example body). */
@@ -208,8 +220,13 @@ const failed = (summary: string): RunResult => ({ summary, ok: false, body: '', 
 /** Sends the request `times` times with its own trace ids, waits for the recordings, opens the averaged flow. */
 export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: RunUi) {
   if (vscode.workspace.isTrusted === false) return ui.result(failed('FlowLens will not send requests in an untrusted folder.'));
-  if (!local.test(req.url)) return ui.result(failed('FlowLens only sends test requests to your own machine (localhost).'));
-  const origin = new URL(req.url).origin;
+  const parsed = parseLocal(req.url);
+  if (!parsed) return ui.result(failed('FlowLens only sends test requests to your own machine (localhost).'));
+  const verb = String(req.verb ?? 'GET').toUpperCase();
+  if (!ALLOWED_VERBS.has(verb)) return ui.result(failed(`Unsupported HTTP verb "${req.verb}".`));
+  const times = Math.min(50, Math.max(1, Math.trunc(Number(req.times) || 1)));
+  req = { ...req, verb, times };
+  const origin = parsed.origin;
   const logged = redactText(req.url.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?')); // the log is written to disk
   ctx.workspaceState.update('flowlens.baseUrl', origin);
   last = req;
@@ -225,7 +242,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
   let grabbed = false;
 
   await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `FlowLens: ${req.verb} ${req.url}`, cancellable: true },
+    { location: vscode.ProgressLocation.Notification, title: `FlowLens: ${req.verb} ${logged}`, cancellable: true },
     async (progress, cancel) => {
       for (let i = 0; i < req.times && !cancel.isCancellationRequested; i++) {
         // Our own trace id, so we know exactly which recording belongs to which call.
@@ -233,9 +250,30 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
         const sent: Record<string, string> = { traceparent: `00-${traceId}-${randomBytes(8).toString('hex')}-01`, 'content-type': 'application/json' };
         if (token) sent.authorization = `Bearer ${token}`;
         const t = Date.now();
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 30_000);
+        const onCancel = cancel.onCancellationRequested?.(() => ac.abort());
         try {
-          const res = await fetch(req.url, { method: req.verb, headers: sent, body: req.body || undefined, redirect: 'manual' });
-          const text = await res.text();
+          const res = await fetch(req.url, { method: req.verb, headers: sent, body: req.body || undefined, redirect: 'manual', signal: ac.signal });
+          let text = '';
+          if (res.body) {
+            const reader = res.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let bytes = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const take = Math.min(value.length, MAX_RES_BYTES - bytes);
+              if (take > 0) chunks.push(value.subarray(0, take));
+              if ((bytes += value.length) >= MAX_RES_BYTES) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
+            }
+            text = Buffer.concat(chunks).toString('utf8');
+          } else {
+            text = (await res.text()).slice(0, MAX_RES_BYTES);
+          }
           try {
             body = JSON.stringify(JSON.parse(text), null, 2).slice(0, 20000);
           } catch {
@@ -243,7 +281,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
           }
           headers = [`${res.status} ${res.statusText}`, ...[...res.headers].map(([k, v]) => `${k}: ${v}`)].join('\n');
           // A login/auth endpoint answered with a JWT: keep it for this origin's endpoints only.
-          const jwt = res.ok && authRoute.test(new URL(req.url).pathname) ? text.match(/"(?:access_?token|id_?token|token|jwt)"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"/i)?.[1] : undefined;
+          const jwt = res.ok && authRoute.test(parsed.pathname) ? text.match(/"(?:access_?token|id_?token|token|jwt)"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"/i)?.[1] : undefined;
           if (jwt && jwt !== token) {
             token = jwt;
             grabbed = true;
@@ -255,6 +293,9 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
         } catch (e) {
           error = String((e as { cause?: unknown }).cause ?? e);
           break;
+        } finally {
+          clearTimeout(timer);
+          onCancel?.dispose();
         }
         progress.report({ increment: 100 / req.times, message: `${i + 1}/${req.times}` });
       }
@@ -263,15 +304,15 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
 
   if (grabbed) ui.token();
   if (error) {
-    log.error(`test request ${req.verb} ${logged} failed: ${redactText(error)}`);
-    ui.result(failed(`Couldn't reach ${new URL(req.url).origin} — is the app running? (${error})`));
+    const safeErr = redactText(error);
+    log.error(`test request ${req.verb} ${logged} failed: ${safeErr}`);
+    ui.result(failed(`Couldn't reach ${origin} — is the app running? (${safeErr})`));
     const choice = await vscode.window.showErrorMessage(
-      `FlowLens: couldn't reach ${req.url} (${error}). Is the app running${req.url.startsWith('https') ? ' (try its http:// address)' : ''}? .NET apps can also run in memory, no server or login needed.`,
+      `FlowLens: couldn't reach ${logged} (${safeErr}). Is the app running${req.url.startsWith('https') ? ' (try its http:// address)' : ''}? .NET apps can also run in memory, no server or login needed.`,
       'Copy .NET in-memory test',
     );
     if (choice) {
-      const u = new URL(req.url);
-      await vscode.env.clipboard.writeText(inMemoryTest(req.verb, u.pathname + u.search, req.body));
+      await vscode.env.clipboard.writeText(inMemoryTest(req.verb, parsed.pathname + parsed.search, req.body));
       vscode.window.showInformationMessage('FlowLens: test copied — see the comments at the top for the 3 setup commands.');
     }
     return;

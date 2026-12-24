@@ -73,6 +73,8 @@ test('MCP server: needs the secret, lists runs, gives findings and boxes without
       assert.match(wrongRoute.content[0].text, /match GET \/api\/orders\/\{id\}/);
       const encodedTraversal = await rpc('tools/call', { name: 'flowlens_run', arguments: { endpoint: 'GET /api/orders/{id}', path: '/api/orders/..%2fadmin' } });
       assert.equal(encodedTraversal.isError, true);
+      const doubleEncoded = await rpc('tools/call', { name: 'flowlens_run', arguments: { endpoint: 'GET /api/orders/{id}', path: '/api/orders/%252e%252e%252fadmin' } });
+      assert.equal(doubleEncoded.isError, true);
 
       // Enterprise read-only switch: flowlens.ai.allowRun = false hides and blocks flowlens_run while keeping read tools.
       settings.set('ai.allowRun', false);
@@ -83,11 +85,14 @@ test('MCP server: needs the secret, lists runs, gives findings and boxes without
       workspace.findFiles = prevFind;
     }
 
-    // Claude setup writes ~/.claude.json (mode 0600) directly without leaking the secret onto ps aux.
+    // Claude setup writes ~/.claude.json (mode 0600) directly without leaking the secret onto ps aux, and refuses to overwrite corrupt JSON.
     process.env.CLAUDE_CONFIG_FILE = join(process.env.FLOWLENS_HOME!, 'claude.json');
     assert.equal(await claudeSetup('/repo/app'), undefined);
     assert.equal(statSync(process.env.CLAUDE_CONFIG_FILE).mode & 0o777, 0o600);
     assert.equal(JSON.parse(readFileSync(process.env.CLAUDE_CONFIG_FILE, 'utf8')).projects['/repo/app'].mcpServers.flowlens.url, url);
+    writeFileSync(process.env.CLAUDE_CONFIG_FILE, '{not-json');
+    assert.match(String(await claudeSetup('/repo/app')), /not valid JSON/);
+    assert.equal(readFileSync(process.env.CLAUDE_CONFIG_FILE, 'utf8'), '{not-json');
 
     // Another window (Middleware) recorded GET /api/rates: one MCP address answers for both, labeled by project.
     const other = createServer((req, res) => {

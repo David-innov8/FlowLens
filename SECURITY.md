@@ -156,7 +156,7 @@ This document lists every security weakness found during the FlowLens audit (Cri
 ## Round 4 — Data-leak, integrity & supply-chain gaps
 
 ### 25. Redaction only looked at attribute *names*, so values walked straight through
-- **Risk:** `redact()` hid an attribute called `db.password`, but not a password *inside* a value. Verified leaks: a GraphQL mutation body (`password:"Hunter2!"`), a JSON message payload (`cardNumber`, `ssn`, `password`), a connection string with credentials (`postgresql://admin:Hunter2@…`), custom auth headers (`x-custom-auth`), and card/SSN numbers in plain text. These reach disk, History and the MCP tools an AI agent reads.
+- **Risk:** `redact()` hid an attribute called `db.password`, but not a password *inside* a value. Verified leaks: a GraphQL mutation body (`password: "<secret>"`), a JSON message payload (`cardNumber`, `ssn`, `password`), a connection URI with inline credentials (`scheme://user:<pw>@host`), custom auth headers (`x-custom-auth`), and card/SSN numbers in plain text. These reach disk, History and the MCP tools an AI agent reads.
 - **Fix (`src/otlp.ts`):** `redactText()` now scrubs `key: value` / `key=value` secrets in place (so the JSON/SQL shape survives), strips `scheme://user:password@host` credentials, masks card and SSN patterns, and the sensitive-attribute list gained `bearer`, `jwt`, `private_key`, `client_secret`, `otp`, `passcode`, `ssn`, `card_number`, `iban` and any `*auth*` header.
 
 ### 26. Prototype pollution from a recorded attribute name
@@ -187,3 +187,17 @@ This document lists every security weakness found during the FlowLens audit (Cri
 - **Risk:** no automated dependency updates, no vulnerability gate in CI, and no security policy or private disclosure path — the basics an enterprise review asks for.
 - **Fix (`.github/dependabot.yml`, `.github/SECURITY.md`, `.github/workflows/ci.yml`):** weekly Dependabot updates for npm, GitHub Actions and NuGet; `npm audit --omit=dev --audit-level=high` as a CI gate; and a security policy with a private reporting route and a documented threat model.
 
+
+## Round 5 (v0.3.7) — Crash, leak & boundary fixes
+
+- **Constant-time compares no longer crash on multi-byte input** (`otlp.ts`, `mcp.ts`, `windows.ts`): byte-length check before `timingSafeEqual`; HTTP header/request timeouts on both servers.
+- **`__proto__` guard now covers JSON decoding and span merging** (`otlp.ts`).
+- **Redaction**: first query param, `$tag$` SQL strings, SQL comments, cloud/API keys (AWS, GitHub, Stripe, Slack), PEM blocks, and saved `.flowlens.json` flows are scrubbed; `flowlens_run` URLs are redacted.
+- **`flowlens_run`**: route/origin always enforced, triple-decode traversal check, verb normalized.
+- **Receiver**: setting changes restart it; non-loopback host needs a 16+ char token.
+- **Retention/wipe**: retention clamped in code; `forgetAll` also clears in-memory traces and the encryption key.
+- **Untrusted workspaces**: Claude setup, MCP config copy, Ask AI and token actions blocked; breakpoints limited to workspace files; corrupt `~/.claude.json` is never overwritten.
+- **Test runner**: 30 s timeout, 2 MB response cap, strict localhost URL parsing, escaped .NET snippet.
+- **Peers**: `~/.flowlens/secret` format validated; peer span pulls capped and filtered to requested ids.
+- **.NET hook**: `http` only, no CR/LF in path, credentials stripped from `url.full`, bounded queues.
+- **Visual Studio / JetBrains**: WebView navigation and message origin locked, UNC/traversal paths refused.

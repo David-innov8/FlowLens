@@ -16,7 +16,11 @@ const dir = (sub = '') => {
   mkdirSync(d, { recursive: true, mode: 0o700 });
   return d;
 };
-const same = (a = '', b = '') => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const same = (a = '', b = '') => {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+};
 
 const hasLivePeer = () =>
   readdirSync(dir('windows')).some((f) => {
@@ -34,15 +38,19 @@ export function secret() {
   if (key) return key;
   const file = join(dir(), 'secret');
   try {
-    if (Date.now() - statSync(file).mtimeMs > SECRET_MAX_AGE && !hasLivePeer()) rmSync(file, { force: true });
+    const expired = Date.now() - statSync(file).mtimeMs > SECRET_MAX_AGE;
+    const valid = /^[0-9a-f]{64}$/.test(readFileSync(file, 'utf8').trim());
+    if ((!valid || expired) && !hasLivePeer()) rmSync(file, { force: true });
   } catch {}
   const tmp = `${file}.${process.pid}`;
-  writeFileSync(tmp, randomBytes(32).toString('hex'), { mode: 0o600 });
+  const fresh = randomBytes(32).toString('hex');
+  writeFileSync(tmp, fresh, { mode: 0o600 });
   try {
     linkSync(tmp, file);
   } catch {} // another window made it first
   rmSync(tmp, { force: true });
-  return (key = readFileSync(file, 'utf8').trim());
+  const loaded = readFileSync(file, 'utf8').trim();
+  return (key = /^[0-9a-f]{64}$/.test(loaded) ? loaded : fresh);
 }
 
 /** HMAC proof derived from `~/.flowlens/secret` so raw secret material is never sent to peer ports. */
@@ -100,12 +108,13 @@ export async function ask<T>(p: Peer, what: string, body?: unknown, timeout = 50
 /** Adds the spans other windows recorded for these requests (the app ran from another window, or another service took part). */
 export async function pullSpans(ids: string[]) {
   if (!ids.length) return;
+  const wanted = new Set(ids);
   for (const p of peers()) {
     for (const [id, spans] of Object.entries((await ask<Record<string, Span[]>>(p, 'spans', ids)) ?? {})) {
-      if (!spans.length) continue;
+      if (!wanted.has(id) || !Array.isArray(spans) || !spans.length) continue;
       if (!traces.has(id)) traces.set(id, []);
       const list = traces.get(id)!;
-      for (const s of spans) if (!list.some((x) => x.spanId === s.spanId)) list.push(s);
+      for (const s of spans) if (list.length < 5000 && !list.some((x) => x.spanId === s.spanId)) list.push(s);
     }
   }
 }

@@ -127,7 +127,7 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
       pathOf.set(s.spanId, parent ? [parent] : []);
       if (parent && s.attrs['flowlens.stack']) {
         const chain: MethodNode[] = [];
-        for (const frame of String(s.attrs['flowlens.stack']).split('\n')) {
+        for (const frame of String(s.attrs['flowlens.stack']).split('\n').slice(0, 30)) {
           const at = frame.lastIndexOf(':');
           const uri = await localFile(frame.slice(0, at));
           const m = uri && (await methodAt(uri, Number(frame.slice(at + 1)) - 1));
@@ -310,7 +310,11 @@ node --require @opentelemetry/auto-instrumentations-node/register server.js
 `;
 
 /** xUnit test that runs the whole API in memory with everyone allowed in, so any endpoint can be recorded. */
-export const inMemoryTest = (verb = 'GET', path = '/api/your-endpoint', body = '') => `// FlowLens in-memory run for ASP.NET Core: no server, no real login, nothing changes in your app.
+export const inMemoryTest = (verb = 'GET', path = '/api/your-endpoint', body = '') => {
+  const safeVerb = verb.replace(/[^A-Za-z]/g, '').toUpperCase() || 'GET';
+  const safePath = path.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
+  const quotes = '"'.repeat(Math.max(3, ...[...body.matchAll(/"+/g)].map((m) => m[0].length + 1)));
+  return `// FlowLens in-memory run for ASP.NET Core: no server, no real login, nothing changes in your app.
 // dotnet new xunit -n Api.FlowRuns && cd Api.FlowRuns
 // dotnet add reference ../Api/Api.csproj && dotnet add package Microsoft.AspNetCore.Mvc.Testing --version "10.*"   (your .NET version: 8.*, 9.*, …)
 // .NET 9 or older: add  public partial class Program { }  at the end of the API's Program.cs.
@@ -343,8 +347,8 @@ public class FlowLensRuns(WebApplicationFactory<Program> factory) : IClassFixtur
 
         for (var i = 0; i < 10; i++)
         {
-            var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod("${verb}"), "${path}")${
-              body ? ` { Content = new StringContent("""${body}""", Encoding.UTF8, "application/json") }` : ''
+            var response = await client.SendAsync(new HttpRequestMessage(new HttpMethod("${safeVerb}"), "${safePath}")${
+              body ? ` { Content = new StringContent(${quotes}\n${body}\n${quotes}, Encoding.UTF8, "application/json") }` : ''
             });
             Console.WriteLine($"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
         }
@@ -368,6 +372,7 @@ public class AllowEveryone : IPolicyEvaluator
         Task.FromResult(PolicyAuthorizationResult.Success());
 }
 `;
+};
 
 export const traceLabel = (spans: Span[]) => {
   const root = spans.reduce((a, b) => (a.start <= b.start ? a : b));

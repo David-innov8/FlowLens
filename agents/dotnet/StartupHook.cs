@@ -54,7 +54,8 @@ static class Recorder
         service = Assembly.GetEntryAssembly()?.GetName().Name ?? "";
         if (string.IsNullOrEmpty(endpoint) || Tool.IsMatch(service)) return;
         var uri = new Uri(endpoint);
-        if (uri.Host is not ("127.0.0.1" or "localhost" or "::1")) return;
+        if (uri.Scheme != Uri.UriSchemeHttp || uri.Host is not ("127.0.0.1" or "localhost" or "::1") || uri.Port <= 0) return;
+        if (uri.AbsolutePath.IndexOfAny(['\r', '\n', ' ', '\t']) >= 0) return;
         (host, port) = (uri.Host, uri.Port);
         if (uri.AbsolutePath.Length > 1) path = $"{uri.AbsolutePath.TrimEnd('/')}/v1/traces";
 
@@ -63,7 +64,7 @@ static class Recorder
             ShouldListenTo = s => !s.Name.StartsWith("Experimental."),
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStarted = a => { if (a.Kind == ActivityKind.Client) a.SetTag("flowlens.stack", Stack()); },
-            ActivityStopped = a => Queue.Enqueue(FromActivity(a)),
+            ActivityStopped = a => { if (Queue.Count < 5000) Queue.Enqueue(FromActivity(a)); },
         });
         DiagnosticListener.AllListeners.Subscribe(new Observer<DiagnosticListener>(l =>
         {
@@ -135,7 +136,7 @@ static class Recorder
         if (Prop(e.Value, "Request") is HttpRequestMessage { RequestUri: { } u } req)
         {
             a.SetTag("http.request.method", req.Method.Method);
-            a.SetTag("url.full", u.GetLeftPart(UriPartial.Path));
+            a.SetTag("url.full", $"{u.Scheme}://{u.Authority}{u.AbsolutePath}");
             a.DisplayName = $"{req.Method} {u.Host}{u.AbsolutePath}";
         }
         if (Prop(e.Value, "Response") is HttpResponseMessage res)
@@ -153,6 +154,7 @@ static class Recorder
         if (e.Key.EndsWith("CommandExecuting"))
         {
             if (Prop(e.Value, "Command") is not DbCommand cmd || cmd.GetType().Namespace?.StartsWith("Npgsql") == true) return;
+            if (Commands.Count >= 1000) Commands.Clear();
             var parent = Activity.Current;
             Commands[id] = new Span
             {
@@ -168,7 +170,7 @@ static class Recorder
         {
             s.End = DateTime.UtcNow;
             if (e.Key.EndsWith("CommandError")) s.Error = (Prop(e.Value, "Exception") as Exception)?.Message ?? "error";
-            Queue.Enqueue(s);
+            if (Queue.Count < 5000) Queue.Enqueue(s);
         }
     }
 

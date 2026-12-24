@@ -78,7 +78,7 @@ async function messageHandlers(uri: vscode.Uri, pos: vscode.Position, entries: E
   const word = typeDoc.getWordRangeAtPosition(type.pos);
   if (!word) return [];
   const typeName = typeDoc.getText(word);
-  const handlerOf = new RegExp(`(?:Handler|Consumer|HandleMessages)\\s*<\\s*${typeName}\\b`);
+  const handlerOf = new RegExp(`(?:Handler|Consumer|HandleMessages)\\s*<\\s*${typeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
 
   const handlers: MethodNode[] = [];
   for (const ref of (await cmd<vscode.Location[]>('vscode.executeReferenceProvider', type.uri, type.pos)) ?? []) {
@@ -169,15 +169,20 @@ export async function localFile(path: string) {
   let uri: vscode.Uri | undefined = vscode.Uri.file(path);
   if (!vscode.workspace.getWorkspaceFolder(uri)) {
     const parts = path.split(/[\\/]/).filter(Boolean);
-    const candidates = await vscode.workspace.findFiles(`**/${parts.at(-1)}`, '**/{node_modules,bin,obj,vendor}/**');
-    const score = (u: vscode.Uri) => {
-      const segs = u.path.split('/');
-      let n = 0;
-      while (n < parts.length && segs[segs.length - 1 - n] === parts[parts.length - 1 - n]) n++;
-      return n;
-    };
-    uri = candidates.sort((a, b) => score(b) - score(a))[0];
+    const leaf = parts.at(-1);
+    if (!leaf || /[*?[\]{}]/.test(leaf)) uri = undefined;
+    else {
+      const candidates = await vscode.workspace.findFiles(`**/${leaf}`, '**/{node_modules,bin,obj,vendor}/**');
+      const score = (u: vscode.Uri) => {
+        const segs = u.path.split('/');
+        let n = 0;
+        while (n < parts.length && segs[segs.length - 1 - n] === parts[parts.length - 1 - n]) n++;
+        return n;
+      };
+      uri = candidates.sort((a, b) => score(b) - score(a))[0];
+    }
   }
+  if (fileCache.size >= 2000) fileCache.clear();
   fileCache.set(path, uri);
   return uri;
 }
