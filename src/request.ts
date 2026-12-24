@@ -5,6 +5,7 @@ import { log } from './log';
 import { traces } from './otlp';
 import { inMemoryTest, timings, traceFlow } from './recording';
 import type { RunResult, SavedFlow, TestRequest, TokenState } from './types';
+import { pullSpans } from './windows';
 
 /** How a run talks to the editor: start recording, show the diagram, report the result and token in the Run bar. */
 export type RunUi = {
@@ -251,8 +252,12 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
   }
 
   // Exporters send in batches (≈5 s); wait for every call's recording.
-  for (let waited = 0; waited < 15000 && ids.some((id) => !traces.has(id)); waited += 500) await sleep(500);
+  for (let waited = 0; waited < 15000 && ids.some((id) => !traces.has(id)); waited += 500) {
+    await sleep(500);
+    if (waited >= 2000) await pullSpans(ids.filter((id) => !traces.has(id))); // the app may have been started in another window
+  }
   await sleep(1000); // late child spans
+  await pullSpans(ids); // parts from other services, recorded in their own windows
   const runs = ids.filter((id) => traces.has(id)).map((id) => traces.get(id)!);
   const before = baselines.get(req.label);
   const needsToken = statuses.has(401) || statuses.has(403);

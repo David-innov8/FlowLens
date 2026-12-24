@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -56,6 +56,10 @@
       {
         "command": "flowlens.stopRecording",
         "title": "FlowLens: Stop Recording"
+      },
+      {
+        "command": "flowlens.receiveOutside",
+        "title": "FlowLens: Receive Outside Apps Here (Docker, other machines)"
       },
       {
         "command": "flowlens.showRecording",
@@ -149,7 +153,7 @@
         "flowlens.recording.port": {
           "type": "number",
           "default": 4318,
-          "description": "Port for the local OTLP/HTTP receiver used by \"Start Recording\". 4318 is the OpenTelemetry default."
+          "description": "Port for apps outside the editor (Docker, other machines, Copy Recording Setup). 4318 is the OpenTelemetry default. Apps started in an editor window are recorded on that window's own port; with several windows, the first one gets this port (\"FlowLens: Receive Outside Apps Here\" moves it)."
         },
         "flowlens.recording.host": {
           "type": "string",
@@ -174,7 +178,7 @@
         "flowlens.mcp.port": {
           "type": "number",
           "default": 4319,
-          "description": "Port of FlowLens's MCP server for AI agents (only on 127.0.0.1, needs a secret key)."
+          "description": "Port of FlowLens's MCP server for AI agents (only on 127.0.0.1, at a secret address). With several editor windows, one serves agents with the recordings of all windows."
         },
         "flowlens.keepRequestsHours": {
           "type": "number",

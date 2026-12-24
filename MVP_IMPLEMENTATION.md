@@ -252,16 +252,16 @@ Protects copies of the editor's files (backups, stolen disk, synced folders). No
 1. **New findings** (`traceFlow`, shown as ⚠ in the diagram too):
    - **Different SQL queries one after another** (same for outgoing HTTP) → ⚠ on the deepest method that makes all of them, e.g. "2 SQL queries ran one after another (SELECT promoters, SELECT teams) — could they be one query, or run at the same time? (EF Core: one DbContext runs one query at a time — combine them, or use IDbContextFactory…)". The same query repeated stays the N+1 warning.
    - **Far-away database** — when even the fastest query takes 30+ ms → ⚠ on the request: "the database looks far away (VPN / SSH tunnel)… times are mostly network".
-2. **MCP server inside the extension** (`src/mcp.ts`, no extra packages): Streamable HTTP, JSON answers, `http://127.0.0.1:4319/mcp` (`flowlens.mcp.port`). Listens on 127.0.0.1 only and needs `Authorization: Bearer <secret>` (random 32 bytes in the keychain) — other programs and web pages get 401. Starts with the editor, reads recordings from memory.
+2. **MCP server inside the extension** (`src/mcp.ts`, no extra packages): Streamable HTTP, JSON answers, `http://127.0.0.1:4319/mcp/<secret>` (`flowlens.mcp.port`; secret = random 32 bytes in `~/.flowlens/secret`, see Post-MVP 10). Listens on 127.0.0.1 only; any other path gets **404, never 401** — on a 401 Cursor starts an OAuth login FlowLens doesn't have ("Waiting for callback…", seen in 0.3.4). The secret is in the path, not a header, because clients always send the URL. Starts with the editor, reads recordings from memory.
    - Cursor: registered automatically (`vscode.cursor.mcp.registerServer`). VS Code: `mcpServerDefinitionProviders` + `vscode.lm.registerMcpServerDefinitionProvider`.
-   - Claude Code: `FlowLens: Set Up Claude Code` runs `claude mcp add --transport http --scope local flowlens <url> --header "Authorization: Bearer …"` in the workspace folder (stored in `~/.claude.json`, nothing written into the repo; re-run replaces the old entry). No `claude` command → error message pointing to Copy MCP Config.
+   - Claude Code: `FlowLens: Set Up Claude Code` runs `claude mcp add --transport http --scope local flowlens <url with secret>` in the workspace folder (stored in `~/.claude.json`, nothing written into the repo; re-run replaces the old entry). No `claude` command → error message pointing to Copy MCP Config.
    - Other agents: `FlowLens: Copy MCP Config` → `.mcp.json` entry with the secret (don't commit it).
    - Off when `flowlens.ai.enabled` is false (server stopped, unregistered).
 3. **Tools (read-only)**
    - `flowlens_list_runs` — recorded endpoints: runs, avg and slowest ms, failures.
    - `flowlens_get_findings(endpoint)` — slowest boxes (own time) with file:line and SQL, warnings, errors, call tree.
    - `flowlens_get_box(endpoint, box)` — one box: time per call (avg/min/max), warnings, error, file:line, code.
-4. **Tests** (`test/mcp.test.ts`) — wrong secret → 401; initialize / notification / tools list; findings and box text; SQL value and `authorization` attribute absent even with `hideSecrets` off; AI off → no server. Checked with the official MCP Inspector client (`tools/list`, `tools/call`).
+4. **Tests** (`test/mcp.test.ts`) — wrong path / no secret / `/.well-known/oauth-*` → 404; initialize / notification / tools list; findings and box text; SQL value and `authorization` attribute absent even with `hideSecrets` off; AI off → no server. Checked with the official MCP Inspector client (`tools/list`, `tools/call`).
 
 **What agents CAN see**
 
@@ -275,12 +275,25 @@ Protects copies of the editor's files (backups, stolen disk, synced folders). No
 - The 🔑 token, passwords, request bodies, response bodies, response headers — they live only in the Run bar's encrypted store, which the MCP server never reads.
 - Span attributes named like password, token, authorization, cookie, secret — always `[redacted]` in MCP answers, even when `flowlens.recording.hideSecrets` is off.
 - SQL parameter values, emails/long numbers in URLs.
-- Anything when `flowlens.ai.enabled` is false; anything without the secret key.
+- Anything when `flowlens.ai.enabled` is false; anything without the secret URL.
 - Write actions: tools only read (no sending requests, no file changes).
 
 Later: `flowlens_run(endpoint, times)` (localhost; POST/PUT/DELETE need a click in the editor) and `flowlens_compare` (before/after).
 
-Not verified yet: inside a real Cursor/VS Code window (registration, agent asking "why is login slow?" on Twists).
+Verified in Cursor (0.3.5): `extension-flowlens` connects (no OAuth prompt).
+
+## Post-MVP 10 — Many editor windows
+
+Problem (seen on Twists): one fixed port (4318) for all windows. The first window to open got it, so Twists' recordings landed in the FlowLens window and the Twists window said "No recording arrived". A failed `listen` also left FlowLens thinking it was recording.
+
+1. **Own port per window** — each window records on its own port (any free one, the same as last time when possible: `workspaceState` `flowlens.ownPort`). `FLOWLENS_ENDPOINT` in that window's terminals/debugger points there (`environmentVariableCollection` is per workspace). Rule: *recordings go to the window the app was started from.* Fixed: a port that fails to open is never counted as recording (`servers` list in `otlp.ts`).
+2. **Port 4318 for outside apps** (Docker, other machines, Copy Recording Setup, `flowlens.recording.port`) — the first window gets it; status bar tooltip says which ports this window has. Another window has it → log + (on Start Recording) "go to the X window · Receive them here". `FlowLens: Receive Outside Apps Here` asks the holder to let go (`release`), then takes it.
+3. **Windows share pieces of a request** — windows list themselves in `~/.flowlens/windows/<pid>.json` (name, port, has 4318; closed windows removed when seen) and talk over 127.0.0.1 at `/flowlens/<secret>/…` on their own port. After ▶ Run, FlowLens asks the other windows for spans of its request ids: the app may run from another window, and a called service (e.g. middleware in its own window) adds its part → one diagram across services. Boxes of another service only map to code through their own files (never a same-named route/method of this project).
+4. **One MCP address for all windows** — the window with port 4319 answers; tool calls go to every window (each maps its own recordings to its own code). `flowlens_list_runs` lists per project (`## TwistsBackend`), findings/box come from the window that has the endpoint (`project` narrows it). Others retry the port every 30 s, so agents keep working when that window closes. Every window registers the same address; closing a window doesn't unregister.
+5. **Shared secret** — `~/.flowlens/secret` (mode 600), created once: written to a temp file, then hard-linked into place, which fails if another window was first. No more each-window-its-own-secret race.
+6. **Tests** — `test/windows.test.ts`: shared secret, peers list (not itself, closed windows removed), spans pulled and merged without duplicates; busy port → not recording; free port picked; peer paths. `test/mcp.test.ts`: two windows behind one address, per-project list, findings routed to the right window, errors from all windows.
+
+Not verified yet: several real Cursor windows (Twists + a middleware) end to end.
 
 ## Known MVP Limits
 

@@ -15,7 +15,7 @@ export type Span = {
 export const traces = new Map<string, Span[]>();
 const MAX_REQUESTS = 100;
 const MAX_OTHER = 50; // health checks, background jobs: kept separately so they can't push out real requests
-let server: http.Server | undefined;
+let servers: http.Server[] = [];
 
 /** A trace that started as an incoming HTTP request — not a health check, background job or outgoing call. */
 export function isRequest(spans: Span[]) {
@@ -188,15 +188,27 @@ export function decodeJson(text: string): Span[] {
   });
 }
 
-/** OTLP/HTTP receiver (protobuf or JSON). Metrics/logs are accepted and ignored. */
-export function startRecording(port: number, host: string, hideSecrets: boolean, onChange: (spans: number, error?: string) => void) {
-  stopRecording();
-  return new Promise<void>((resolve, reject) => {
-    server = http.createServer((req, res) => {
+/**
+ * OTLP/HTTP receiver (protobuf or JSON) on one more port; resolves with the port (0 = any free one). Metrics/logs are accepted and ignored.
+ * `peer` answers other FlowLens windows (paths starting with /flowlens/).
+ */
+export function startRecording(
+  port: number,
+  host: string,
+  hideSecrets: boolean,
+  onChange: (spans: number, error?: string) => void,
+  peer?: (url: string, body: string) => Promise<unknown>,
+) {
+  return new Promise<number>((resolve, reject) => {
+    const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
+      req.on('end', async () => {
         const json = !!req.headers['content-type']?.includes('json');
+        if (req.url?.startsWith('/flowlens/')) {
+          const answer = await peer?.(req.url, Buffer.concat(chunks).toString()).catch(() => undefined);
+          return answer === undefined ? res.writeHead(404).end() : res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+        }
         try {
           let body = Buffer.concat(chunks);
           if (req.headers['content-encoding'] === 'gzip') body = zlib.gunzipSync(body);
@@ -224,15 +236,24 @@ export function startRecording(port: number, host: string, hideSecrets: boolean,
       });
     });
     server.once('error', reject);
-    server.listen(port, host, resolve);
+    server.listen(port, host, () => {
+      servers.push(server); // only once it really listens
+      resolve((server.address() as { port: number }).port);
+    });
   });
 }
 
-export const isRecording = () => !!server;
+export const isRecording = () => servers.length > 0;
 
-/** Stops the receiver and forgets everything recorded (it may contain personal data). */
+export function closePort(port: number) {
+  const gone = servers.filter((s) => (s.address() as { port: number } | null)?.port === port);
+  for (const s of gone) s.close();
+  servers = servers.filter((s) => !gone.includes(s));
+}
+
+/** Stops every receiver port and forgets everything recorded (it may contain personal data). */
 export function stopRecording() {
-  server?.close();
-  server = undefined;
+  for (const s of servers) s.close();
+  servers = [];
   traces.clear();
 }

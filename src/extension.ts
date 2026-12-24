@@ -3,8 +3,9 @@ import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
 import { log } from './log';
-import { claudeSetup, mcpConfig, startMcp, stopMcp } from './mcp';
-import { isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
+import { claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from './mcp';
+import { closePort, isRecording, isRequest, startRecording, stopRecording, traces } from './otlp';
+import { announce, ask, peers, secret } from './windows';
 import { dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
 import { forgetAll, forgetExpired, isHttp, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
@@ -27,6 +28,8 @@ const toBar = (msg: ToWebview) => {
 const config = () => vscode.workspace.getConfiguration('flowlens');
 const hidden = () => config().get<string[]>('hideCalls', []);
 let hookEnv: Record<string, string> | undefined; // set while .NET apps started in the editor are recorded
+let ownPort: number | undefined; // this window's recording port
+let outside = false; // this window also has the shared port for apps outside the editor
 const sendConfig = () => post({ type: 'config', ai: config().get('ai.enabled', true), hide: hidden(), attach: !!hookEnv });
 
 const sourceBreakpoints = () =>
@@ -69,11 +72,11 @@ export function activate(ctx: vscode.ExtensionContext) {
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
   status.command = 'flowlens.showRecording';
-  status.tooltip = 'FlowLens is recording OpenTelemetry traces — click to open one';
   const requests = () => [...traces.values()].filter(isRequest);
   const updateStatus = () => {
     const n = requests().length;
     status.text = `$(record) FlowLens: ${n} request${n === 1 ? '' : 's'}`;
+    status.tooltip = `FlowLens records apps started in this window (port ${ownPort})${outside ? ` and apps outside the editor (port ${config().get('recording.port', 4318)})` : ''} — click to open a request`;
     status.show();
   };
   const copySetup = async () => {
@@ -95,24 +98,59 @@ export function activate(ctx: vscode.ExtensionContext) {
     if (!isRecording()) await vscode.commands.executeCommand('flowlens.startRecording');
     return isRecording();
   };
+  const onSpans = (spans: number, error?: string) => {
+    if (error) log.error(`bad OTLP payload: ${error}`);
+    else log.trace(`received ${spans} spans`);
+    updateStatus();
+  };
+  // Other FlowLens windows: spans of their requests, agent tool calls, "give me the port for outside apps".
+  const peerApi = async (url: string, body: string) => {
+    const [, , key, what] = url.split('/');
+    if (key !== secret()) return;
+    if (what === 'spans') return Object.fromEntries((JSON.parse(body) as string[]).map((id) => [id, traces.get(id) ?? []]));
+    if (what === 'tool') {
+      const { name, args } = JSON.parse(body);
+      return localTool(name, args);
+    }
+    if (what === 'release') {
+      closePort(config().get('recording.port', 4318));
+      outside = false;
+      announce(ownPort, outside);
+      updateStatus();
+      log.info('another window now receives apps outside the editor');
+      return {};
+    }
+  };
+  // Each window records on its own port (apps started in its terminals/debugger send there), so windows never steal each other's
+  // recordings. The shared port (4318) is for apps outside the editor (Docker, other machines): the first window to open it has it.
   const listen = async (quiet: boolean) => {
+    const hide = config().get('recording.hideSecrets', true);
+    if (!ownPort) {
+      const last = ctx.workspaceState.get<number>('flowlens.ownPort', 0); // same port as last time: running apps keep working
+      ownPort = await startRecording(last, '127.0.0.1', hide, onSpans, peerApi).catch(() => startRecording(0, '127.0.0.1', hide, onSpans, peerApi));
+      ctx.workspaceState.update('flowlens.ownPort', ownPort);
+      log.info(`recording apps started in this window on 127.0.0.1:${ownPort}`);
+    }
     const port = config().get('recording.port', 4318);
     const host = config().get('recording.host', '127.0.0.1');
-    try {
-      await startRecording(port, host, config().get('recording.hideSecrets', true), (spans, error) => {
-        if (error) log.error(`bad OTLP payload: ${error}`);
-        else log.trace(`received ${spans} spans`);
-        updateStatus();
-      });
-    } catch (e) {
-      log.error(`can't listen on ${host}:${port}: ${e}`);
-      if (!quiet)
-        vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
-      return;
+    if (!outside) {
+      try {
+        await startRecording(port, host, hide, onSpans);
+        outside = true;
+        log.info(`recording apps outside the editor on ${host}:${port}`);
+      } catch (e) {
+        const holder = peers().find((p) => p.outside);
+        log.info(`apps outside the editor (port ${port}) go to ${holder ? `the "${holder.name}" window` : `another program (${e})`}`);
+        if (!quiet && holder)
+          vscode.window
+            .showInformationMessage(`FlowLens: recording apps started in this window. Apps outside the editor (Docker, other machines, port ${port}) go to the "${holder.name}" window.`, 'Receive them here')
+            .then((choice) => choice && vscode.commands.executeCommand('flowlens.receiveOutside'));
+        else if (!quiet) vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
+      }
     }
-    log.info(`recording on ${host}:${port}`);
+    announce(ownPort, outside);
     updateStatus();
-    if (quiet) return;
+    if (quiet || !outside) return;
     // Auto-forwards the port when running over SSH, WSL or Dev Containers.
     const forwarded = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
     vscode.window
@@ -135,11 +173,11 @@ export function activate(ctx: vscode.ExtensionContext) {
       log.info(`.NET apps are not recorded automatically: ${blocker} (needs .NET 8+). Use "FlowLens: Copy Recording Setup" instead.`);
       return sendConfig();
     }
-    hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${config().get('recording.port', 4318)}` };
+    if (!ownPort) await listen(true);
+    hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${ownPort}` };
     for (const [k, v] of Object.entries(hookEnv)) env.replace(k, v);
-    env.description = 'FlowLens records .NET apps started here';
-    log.info('.NET apps started from the editor (terminal or debugger) are recorded');
-    if (!isRecording()) await listen(true);
+    env.description = 'FlowLens records .NET apps started in this window';
+    log.info('.NET apps started from this window (terminal or debugger) are recorded');
     sendConfig();
   };
   ext = ctx;
@@ -190,19 +228,20 @@ export function activate(ctx: vscode.ExtensionContext) {
     log,
     status,
     { dispose: stopRecording },
+    { dispose: () => announce(undefined, false) },
     { dispose: () => clearInterval(hourly) },
-    { dispose: stopMcp },
+    { dispose: () => stopMcp(false) }, // other windows still serve agents at the same address
     vscode.commands.registerCommand('flowlens.setupClaude', async () => {
       if (!config().get('ai.enabled', true)) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
       const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!cwd) return vscode.window.showInformationMessage('FlowLens: open a folder first.');
-      const error = await claudeSetup(ctx, cwd);
+      const error = await claudeSetup(cwd);
       if (!error) return vscode.window.showInformationMessage('FlowLens: Claude Code is set up for this project. Start (or restart) `claude` here and ask "why is POST /api/login slow?".');
       vscode.window.showErrorMessage(`FlowLens: couldn't set up Claude Code — ${error}. "FlowLens: Copy MCP Config" gives you the config to paste instead.`);
     }),
     vscode.commands.registerCommand('flowlens.copyMcpConfig', async () => {
       if (!config().get('ai.enabled', true)) return vscode.window.showInformationMessage('FlowLens: AI is turned off ("flowlens.ai.enabled"), so agents get no access.');
-      await vscode.env.clipboard.writeText(await mcpConfig(ctx));
+      await vscode.env.clipboard.writeText(mcpConfig());
       vscode.window.showInformationMessage('FlowLens: MCP config copied — paste it into .mcp.json (Claude Code) or your agent\'s MCP settings. It contains a secret key: don\'t commit it.');
     }),
     vscode.commands.registerCommand('flowlens.showLog', () => log.show()),
@@ -289,8 +328,17 @@ export function activate(ctx: vscode.ExtensionContext) {
       ui.token();
       vscode.window.showInformationMessage('FlowLens: saved test requests, answers and token removed.');
     }),
+    vscode.commands.registerCommand('flowlens.receiveOutside', async () => {
+      const holder = peers().find((p) => p.outside);
+      if (holder) await ask(holder, 'release');
+      await new Promise((r) => setTimeout(r, 300)); // let the port close
+      await listen(false);
+    }),
     vscode.commands.registerCommand('flowlens.stopRecording', () => {
       stopRecording();
+      ownPort = undefined;
+      outside = false;
+      announce(undefined, false);
       status.hide();
       log.info('recording stopped, recorded requests cleared');
     }),

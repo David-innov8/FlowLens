@@ -8,12 +8,13 @@ const ms = (micros: number) => `${(micros / 1000).toFixed(1)} ms`;
 const norm = (route: string) => route.toLowerCase().replace(/\/+/g, '/').replace(/\/$/, '');
 
 /** Finds the method a span ran in: code.* attributes first, then function name, then HTTP route → entry point. */
-async function spanMethod(s: Span, entries: () => Promise<EntryPoint[]>): Promise<MethodNode | undefined> {
+async function spanMethod(s: Span, entries: () => Promise<EntryPoint[]>, foreign: boolean): Promise<MethodNode | undefined> {
   const a = s.attrs;
   const file = a['code.filepath'] ?? a['code.file.path'];
   const line = Number(a['code.lineno'] ?? a['code.line.number'] ?? 0);
   const uri = file ? await localFile(String(file)) : undefined;
   if (uri && line) return methodAt(uri, line - 1);
+  if (foreign) return; // another service: only its own files map to code here, never a same-named method or route of this project
 
   const qualified = String(a['code.function'] ?? a['code.function.name'] ?? '');
   if (qualified) {
@@ -76,6 +77,7 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
     const t0 = Math.min(...spans.map((s) => s.start));
     const byId = new Map(spans.map((s) => [s.spanId, s]));
     const services = new Set(spans.map((s) => s.attrs['service.name']).filter(Boolean));
+    const home = spans.find((s) => !byId.has(s.parentId))?.attrs['service.name']; // the service that got the request
     const nodeOf = new Map<string, string>(); // spanId → node id
     const pathOf = new Map<string, string[]>(); // spanId → node ids from its parent span down to the method that made the call
     const perRun = new Map<string, number>(); // node id → spans in this run
@@ -83,7 +85,7 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
     for (const s of [...spans].sort((a, b) => a.start - b.start)) {
       const sql = String(s.attrs['db.query.text'] ?? s.attrs['db.statement'] ?? '');
       const svc = services.size > 1 && s.attrs['service.name'] ? `[${s.attrs['service.name']}] ` : '';
-      const matched = await spanMethod(s, entries);
+      const matched = await spanMethod(s, entries, services.size > 1 && s.attrs['service.name'] !== home);
       const node = matched
         ? { ...matched, detail: `${svc}${matched.detail}`.trim() }
         : {

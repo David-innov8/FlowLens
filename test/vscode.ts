@@ -1,5 +1,9 @@
 // Stand-in for the `vscode` module so plain logic can run under `node --test` (see "test" in package.json).
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+process.env.FLOWLENS_HOME = mkdtempSync(join(tmpdir(), 'flowlens-test-')); // never the real ~/.flowlens
 
 const uri = (path: string) => ({ path, fsPath: path, scheme: 'file', toString: () => `file://${path}` });
 export const Uri = { file: uri, parse: (s: string) => uri(s.replace(/^file:\/\//, '')) };
