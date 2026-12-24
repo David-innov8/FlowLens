@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1 — builds the .NET recording hook shipped in the .vsix
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v4.3.1 — builds the .NET recording hook shipped in the .vsix
         with:
           dotnet-version: 8.0.x
       - run: npm ci
