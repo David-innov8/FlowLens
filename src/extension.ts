@@ -12,6 +12,7 @@ import { announce, ask, peers, signReply, verifyPeer } from './windows';
 import { attachState, dockerDotnetSetup, dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
 import { forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
+import { missingTools, tools, type Tool } from './tools';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
 
 declare const __HOOK_SHA256__: string | undefined;
@@ -55,6 +56,8 @@ export function activate(ctx: vscode.ExtensionContext) {
       const lang = vscode.window.activeTextEditor?.document.languageId ?? '';
       const name = { csharp: 'C#', go: 'Go', python: 'Python', java: 'Java', kotlin: 'Kotlin', rust: 'Rust' }[lang] ?? lang;
       log.warn(`no method found (${lang} language server missing or cursor outside a method)`);
+      const tool = tools(vscode.env.appName.toLowerCase().includes('cursor')).find((t) => t.lang === lang);
+      if (tool && !tool.ready.some((id) => vscode.extensions.getExtension(id))) return void ensureTools([tool.lang]);
       vscode.window
         .showWarningMessage(`FlowLens: no method found here. Put the cursor inside a method. If it still fails, the ${name} extension may be missing.`, `Find ${name} extension`)
         .then((choice) => choice && vscode.commands.executeCommand('workbench.extensions.search', name));
@@ -231,22 +234,41 @@ export function activate(ctx: vscode.ExtensionContext) {
         .then((c) => c && vscode.commands.executeCommand('workbench.action.terminal.new'));
     sendConfig();
   };
-  const csharpReady = () =>
-    ['ms-dotnettools.csharp', 'anysphere.csharp', 'muhammad-sammy.csharp', 'nromanov.dotrush'].some((id) => vscode.extensions.getExtension(id));
+  const ensureTools = async (only?: string[]) => {
+    const cursor = vscode.env.appName.toLowerCase().includes('cursor');
+    const catalog = tools(cursor).filter((t) => !only || only.includes(t.lang));
+    const present = (
+      await Promise.all(catalog.map(async (t) => ((await vscode.workspace.findFiles(t.glob, '**/{bin,obj,node_modules,.venv,venv,target}/**', 1)).length ? t.lang : '')))
+    ).filter(Boolean);
+    const missing = missingTools(catalog, only ?? present, (id) => !!vscode.extensions.getExtension(id));
+    if (!missing.length) return;
+    const names = missing.map((t) => t.name).join(' and ');
+    const choice = await vscode.window.showInformationMessage(`FlowLens needs ${names} tools to draw flows. Download them now?`, 'Download', 'Not now');
+    if (choice !== 'Download') return;
+    const failed: Tool[] = [];
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `FlowLens is downloading ${names} tools…` }, async (progress) => {
+      for (const tool of missing) {
+        progress.report({ message: tool.name });
+        try {
+          await vscode.commands.executeCommand('workbench.extensions.installExtension', tool.install);
+        } catch (e) {
+          log.warn(`install ${tool.install} failed: ${e}`);
+          failed.push(tool);
+        }
+      }
+    });
+    if (failed.length) {
+      const again = await vscode.window.showErrorMessage(`FlowLens could not download ${failed.map((t) => t.name).join(' and ')} tools.`, 'Find in Extensions');
+      if (again) vscode.commands.executeCommand('workbench.extensions.search', failed[0].install);
+      return;
+    }
+    const reload = await vscode.window.showInformationMessage(`${names} tools are installed. Reload the window so FlowLens can use them.`, 'Reload');
+    if (reload) vscode.commands.executeCommand('workbench.action.reloadWindow');
+  };
   const firstRun = async () => {
+    await ensureTools();
     const projects = await vscode.workspace.findFiles('**/*.csproj', '**/{bin,obj,node_modules}/**', 1);
     if (!projects.length) return;
-    if (!csharpReady()) {
-      const cursor = vscode.env.appName.toLowerCase().includes('cursor');
-      vscode.window
-        .showWarningMessage(
-          cursor
-            ? 'FlowLens needs a C# extension with call hierarchy. On Cursor, install Cursor’s C# tools (Microsoft’s debugger is VS Code–only).'
-            : 'FlowLens needs the C# extension (ms-dotnettools.csharp 2.140+) to draw flows.',
-          'Find C# extension',
-        )
-        .then((c) => c && vscode.commands.executeCommand('workbench.extensions.search', cursor ? 'C#' : 'ms-dotnettools.csharp'));
-    }
     if (ctx.globalState.get('flowlens.dotnetWelcome')) return;
     await ctx.globalState.update('flowlens.dotnetWelcome', true);
     vscode.window
