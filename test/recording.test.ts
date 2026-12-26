@@ -89,6 +89,13 @@ test('.NET hook only for .NET 8+ apps and SDKs', () => {
   assert.equal(hookBlocker(['<TargetFramework>net9.0</TargetFramework>', '<TargetFrameworks>net8.0;net6.0</TargetFrameworks>']), 'a project targets net6.0');
   assert.equal(hookBlocker(['<TargetFramework>netcoreapp3.1</TargetFramework>']), 'a project targets netcoreapp3.1');
   assert.equal(hookBlocker(['<TargetFramework>net8.0</TargetFramework>'], '{ "sdk": { "version": "7.0.410" } }'), 'global.json pins .NET SDK 7');
+  assert.equal(
+    hookBlocker([
+      '<Project Sdk="Microsoft.NET.Sdk"><TargetFramework>net6.0</TargetFramework></Project>',
+      '<Project Sdk="Microsoft.NET.Sdk.Web"><TargetFramework>net8.0</TargetFramework></Project>',
+    ]),
+    undefined,
+  );
 });
 
 test('token: shortened for display, expiry read from the JWT', () => {

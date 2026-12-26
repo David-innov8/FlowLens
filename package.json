@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -89,7 +89,7 @@
       },
       {
         "command": "flowlens.copySetup",
-        "title": "FlowLens: Copy Recording Setup (.NET, Go, Node.js)"
+        "title": "FlowLens: Copy Recording Setup (.NET, Go, Node.js, Docker)"
       },
       {
         "command": "flowlens.sendRequest",
@@ -163,12 +163,23 @@
           {
             "id": "record",
             "title": "Record a real request",
-            "description": ".NET 8+: start your app in a new terminal (or debug it) and ▶ Run — FlowLens records it, no setup. Other languages or Docker: add OpenTelemetry, start the receiver, send a request, then open it.\n[Copy Setup](command:flowlens.copySetup)\n[Start Recording](command:flowlens.startRecording)",
+            "description": ".NET 8+: install C# tools, open a **new** terminal, start the API (`dotnet run` or F5), then Send Test Request. FlowLens records it with no Program.cs edits. Old terminals must be restarted. Docker: Copy Setup → .NET in Docker.\n[Copy Setup](command:flowlens.copySetup)\n[Send Test Request](command:flowlens.sendRequest)\n[Start Recording](command:flowlens.startRecording)",
             "media": {
               "markdown": "README.md"
             },
             "completionEvents": [
               "onCommand:flowlens.startRecording"
+            ]
+          },
+          {
+            "id": "agents",
+            "title": "Ask an agent",
+            "description": "Cursor registers FlowLens automatically. Claude Code: Set Up Claude Code once. Ask why an endpoint is slow, or to test endpoints and compare before/after.\n[Set Up Claude Code](command:flowlens.setupClaude)\n[Copy MCP Config](command:flowlens.copyMcpConfig)",
+            "media": {
+              "markdown": "README.md"
+            },
+            "completionEvents": [
+              "onCommand:flowlens.setupClaude"
             ]
           }
         ]

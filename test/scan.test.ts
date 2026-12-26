@@ -12,6 +12,8 @@ test('finds entry points across frameworks', async () => {
   vscode.workspace.findFiles = async () => readdirSync(dir).map((f) => vscode.Uri.file(join(dir, f)));
   const labels = (await findEntryPoints()).map((e) => e.label).sort();
   assert.deepEqual(labels, [
+    'GET /api/Items/Mine',
+    'GET /api/items/mine',
     'GET /api/payouts/{id}',
     'GET /items/{item_id}',
     'GET /users/:id',

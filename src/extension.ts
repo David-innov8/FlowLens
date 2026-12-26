@@ -4,12 +4,12 @@ import { basename } from 'node:path';
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
-import { compare, describeRun, listRuns, loadRun, pruneRuns } from './history';
+import { compare, describeRun, listRuns, loadRawRequest, loadRun, pruneRuns } from './history';
 import { log } from './log';
 import { aiAllowed, claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from './mcp';
 import { closePort, isRecording, isRequest, redact, startRecording, stopRecording, traces } from './otlp';
 import { announce, ask, peers, signReply, verifyPeer } from './windows';
-import { dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
+import { attachState, dockerDotnetSetup, dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
 import { forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
@@ -84,13 +84,14 @@ export function activate(ctx: vscode.ExtensionContext) {
   const updateStatus = () => {
     const n = requests().length;
     status.text = `$(record) FlowLens: ${n} request${n === 1 ? '' : 's'}`;
-    status.tooltip = `FlowLens records apps started in this window (port ${ownPort})${outside ? ` and apps outside the editor (port ${config().get('recording.port', 4318)})` : ''} — click to open a request`;
+    status.tooltip = `FlowLens records apps started in this window (port ${ownPort})${outside ? ` and apps outside the editor (port ${config().get('recording.port', 4318)})` : ''}${attachState.reason ? ` · auto-record: ${attachState.reason}` : ''} — click to open a request`;
     status.show();
   };
   const copySetup = async () => {
     const pick = await vscode.window.showQuickPick(
       [
         { label: '.NET', setup: dotnetSetup, hint: 'paste it into Program.cs' },
+        { label: '.NET in Docker', setup: dockerDotnetSetup, hint: 'set recording.host and token, then paste' },
         { label: 'Go', setup: goSetup, hint: 'paste it into your main package' },
         { label: 'Node.js', setup: nodeSetup, hint: 'run the commands in a terminal' },
         { label: '.NET in-memory test', description: 'no server, no real login', setup: inMemoryTest(), hint: 'see the comments at the top' },
@@ -192,28 +193,69 @@ export function activate(ctx: vscode.ExtensionContext) {
     const env = ctx.environmentVariableCollection;
     env.clear();
     hookEnv = undefined;
-    if (!trusted() || !config().get('recording.autoAttach', true) || !existsSync(hookDll)) return sendConfig();
+    attachState.on = false;
+    attachState.reason = '';
+    if (!trusted() || !config().get('recording.autoAttach', true) || !existsSync(hookDll)) {
+      attachState.reason = !trusted() ? 'trust this folder first' : !config().get('recording.autoAttach', true) ? 'auto-attach is off' : 'hook DLL missing';
+      return sendConfig();
+    }
     // Fail closed: a DLL on disk with no hash baked into the bundle is exactly the tampered/out-of-sync case, so refuse to inject it.
     const expectedHook = typeof __HOOK_SHA256__ === 'string' ? __HOOK_SHA256__ : '';
     if (!expectedHook || createHash('sha256').update(readFileSync(hookDll)).digest('hex') !== expectedHook) {
+      attachState.reason = 'hook DLL failed its integrity check';
       log.error('FlowLens.StartupHook.dll could not be verified against the build hash — refusing to inject DOTNET_STARTUP_HOOKS');
+      vscode.window.showErrorMessage('FlowLens: the .NET recorder failed its integrity check, so apps will not be recorded automatically. Reinstall FlowLens.');
       return sendConfig();
     }
     const projects = await vscode.workspace.findFiles('**/*.csproj', '**/{bin,obj,node_modules}/**', 500);
     if (!projects.length) return sendConfig();
+    if (!ownPort) await listen(true);
     const read = async (u: vscode.Uri) => new TextDecoder().decode(await vscode.workspace.fs.readFile(u));
     const [globalJson] = await vscode.workspace.findFiles('**/global.json', '**/node_modules/**', 1);
     const blocker = hookBlocker(await Promise.all(projects.map(read)), globalJson && (await read(globalJson)));
     if (blocker) {
+      attachState.reason = `${blocker} (needs .NET 8+)`;
       log.info(`.NET apps are not recorded automatically: ${blocker} (needs .NET 8+). Use "FlowLens: Copy Recording Setup" instead.`);
+      vscode.window.showWarningMessage(`FlowLens: .NET auto-record is off — ${blocker}. Use Copy Recording Setup, or retarget the app to .NET 8+.`);
       return sendConfig();
     }
-    if (!ownPort) await listen(true);
     hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${ownPort}/${hookToken}` };
-    for (const [k, v] of Object.entries(hookEnv)) env.replace(k, v);
+    env.prepend('DOTNET_STARTUP_HOOKS', `${hookDll};`);
+    env.replace('FLOWLENS_ENDPOINT', hookEnv.FLOWLENS_ENDPOINT);
     env.description = 'FlowLens records .NET apps started in this window';
+    attachState.on = true;
     log.info('.NET apps started from this window (terminal or debugger) are recorded');
+    if (vscode.window.terminals.length)
+      vscode.window
+        .showInformationMessage('FlowLens: terminals opened before this window need a restart so .NET apps can be recorded.', 'Open terminal')
+        .then((c) => c && vscode.commands.executeCommand('workbench.action.terminal.new'));
     sendConfig();
+  };
+  const csharpReady = () =>
+    ['ms-dotnettools.csharp', 'anysphere.csharp', 'muhammad-sammy.csharp', 'nromanov.dotrush'].some((id) => vscode.extensions.getExtension(id));
+  const firstRun = async () => {
+    const projects = await vscode.workspace.findFiles('**/*.csproj', '**/{bin,obj,node_modules}/**', 1);
+    if (!projects.length) return;
+    if (!csharpReady()) {
+      const cursor = vscode.env.appName.toLowerCase().includes('cursor');
+      vscode.window
+        .showWarningMessage(
+          cursor
+            ? 'FlowLens needs a C# extension with call hierarchy. On Cursor, install Cursor’s C# tools (Microsoft’s debugger is VS Code–only).'
+            : 'FlowLens needs the C# extension (ms-dotnettools.csharp 2.140+) to draw flows.',
+          'Find C# extension',
+        )
+        .then((c) => c && vscode.commands.executeCommand('workbench.extensions.search', cursor ? 'C#' : 'ms-dotnettools.csharp'));
+    }
+    if (ctx.globalState.get('flowlens.dotnetWelcome')) return;
+    await ctx.globalState.update('flowlens.dotnetWelcome', true);
+    vscode.window
+      .showInformationMessage('FlowLens .NET: 1) C# tools  2) new terminal  3) start the API  4) Send Test Request. No Program.cs edits on .NET 8+.', 'Open walkthrough', 'New terminal', 'Send Test Request')
+      .then((c) => {
+        if (c === 'Open walkthrough') vscode.commands.executeCommand('workbench.action.openWalkthrough', 'frenzy.flowlens#start');
+        if (c === 'New terminal') vscode.commands.executeCommand('workbench.action.terminal.new');
+        if (c === 'Send Test Request') vscode.commands.executeCommand('flowlens.sendRequest');
+      });
   };
   ext = ctx;
   ui = {
@@ -254,7 +296,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   openEndpoint = openEntry;
 
   if (config().get('checkForUpdates', false)) checkForUpdate(ctx, false).catch((e) => log.warn(`update check failed: ${e}`));
-  autoAttach().catch((e) => log.warn(`auto-recording setup failed: ${e}`));
+  autoAttach()
+    .then(() => firstRun())
+    .catch((e) => log.warn(`auto-recording setup failed: ${e}`));
   const prune = () => {
     forgetExpired(ctx).catch((e) => log.warn(`removing old saved requests failed: ${e}`));
     pruneRuns(ctx).catch((e) => log.warn(`removing old runs failed: ${e}`));
@@ -306,8 +350,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     }),
     vscode.debug.registerDebugConfigurationProvider('*', {
       // hookEnv wins over c.env so a workspace's launch.json cannot point FLOWLENS_ENDPOINT at an external server.
-      resolveDebugConfiguration: (_, c) =>
-        hookEnv && c.request === 'launch' && /coreclr|dotnet/.test(c.type) ? { ...c, env: { ...c.env, ...hookEnv } } : c,
+      resolveDebugConfiguration: (_, c) => {
+        if (hookEnv && c.request === 'attach' && /coreclr|dotnet/.test(c.type))
+          vscode.window.showInformationMessage('FlowLens: attach cannot load the recorder. Start the app with launch, or from a new terminal.');
+        if (!(hookEnv && c.request === 'launch' && /coreclr|dotnet|iisexpress/.test(String(c.type)))) return c;
+        const prev = String(c.env?.DOTNET_STARTUP_HOOKS ?? '');
+        return { ...c, env: { ...c.env, ...hookEnv, DOTNET_STARTUP_HOOKS: prev && !prev.includes(hookEnv.DOTNET_STARTUP_HOOKS) ? `${hookEnv.DOTNET_STARTUP_HOOKS};${prev}` : hookEnv.DOTNET_STARTUP_HOOKS } };
+      },
     }),
     // Saved file → refresh its boxes (code and line numbers) in the open diagram.
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
@@ -374,7 +423,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand('flowlens.replayRequest', () => replay(ctx, ui)),
     vscode.commands.registerCommand('flowlens.forgetToken', async () => {
-      await saveToken(ctx, '');
+      await ctx.secrets.delete('flowlens.token');
       ui.token();
       vscode.window.showInformationMessage('FlowLens: saved token removed.');
     }),
@@ -507,14 +556,23 @@ async function route(msg: ToExtension) {
       return post({ type: 'endpoints', list: list.sort((a, b) => (recent.indexOf(a.label) + 1 || 1e9) - (recent.indexOf(b.label) + 1 || 1e9)) });
     }
     case 'history:list':
-      return post({ type: 'history', list: (await listRuns(ext)).map(({ flow, ...item }) => item) });
+      return post({ type: 'history', list: (await listRuns(ext)).map(({ flow, request, result, ...item }) => item) });
     case 'history:open':
     case 'history:compare': {
       const runs = await Promise.all((msg.type === 'history:open' ? [msg.id] : msg.ids).map((id) => loadRun(ext, id)));
-      const shown = runs.length === 2 ? compare(runs[0], runs[1]) : { flow: runs[0].flow, note: `${runs[0].label}: recorded ${describeRun(runs[0])}` };
-      initial = { type: 'graph:load', flow: shown.flow, note: shown.note };
+      const shown = runs.length === 2 ? compare(runs[0], runs[1]) : { flow: runs[0].flow, note: `${runs[0].label}: ${describeRun(runs[0])}` };
+      // One run: the Run bar gets the request exactly as sent while it is kept (keepRequestsHours), else the redacted copy.
+      const [one] = runs.length === 1 ? runs : [];
+      const raw = one && (await loadRawRequest(ext, one.id));
+      const hidden = one?.request && !raw && /\[redacted\]/.test(one.request.url + one.request.body);
+      const hours = config().get('keepRequestsHours', 24);
+      const note = hidden ? `${shown.note} · secrets hidden (originals are kept ${hours} h): fill in the [redacted] values before ▶ Run` : shown.note;
+      initial = { type: 'graph:load', flow: shown.flow, note };
       bar.clear();
-      return post(initial);
+      post(initial);
+      if (one?.request) toBar({ type: 'run:target', request: raw ?? one.request });
+      if (one?.result) toBar({ type: 'run:result', ...one.result });
+      return;
     }
     case 'endpoint:open': {
       const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === msg.label);

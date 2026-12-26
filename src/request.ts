@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { dirname } from 'node:path';
 import * as vscode from 'vscode';
 import { resolveEntry, type EntryPoint } from './entrypoints';
 import { clearRuns, saveRun } from './history';
@@ -23,7 +24,7 @@ const KEY = 'flowlens.key'; // OS keychain: AES-256 key for SAVED
 const SAVED = 'flowlens.requests'; // workspace storage, encrypted: endpoint label → last request + result
 type Saved = Record<string, { request: TestRequest; result?: RunResult; savedAt: number }>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const keepMs = () => Math.min(720, Math.max(1, Number(vscode.workspace.getConfiguration('flowlens').get('keepRequestsHours', 24)) || 24)) * 3_600_000;
+export const keepMs = () => Math.min(720, Math.max(1, Number(vscode.workspace.getConfiguration('flowlens').get('keepRequestsHours', 24)) || 24)) * 3_600_000;
 
 async function cipherKey(ctx: vscode.ExtensionContext) {
   let key = await ctx.secrets.get(KEY);
@@ -69,17 +70,31 @@ async function loadSaved(ctx: vscode.ExtensionContext): Promise<Saved> {
   return fresh;
 }
 
-async function getToken(ctx: vscode.ExtensionContext, origin?: string): Promise<string | undefined> {
+type Auth = { token?: string; cookie?: string; savedAt: number; origin?: string };
+
+async function readAuth(ctx: vscode.ExtensionContext): Promise<Auth | undefined> {
   const raw = await ctx.secrets.get(TOKEN);
   if (!raw) return;
-  if (!raw.startsWith('{')) return (await saveToken(ctx, raw, origin), raw); // before 0.3.4: its 24 h start now
-  const { token, savedAt, origin: savedOrigin } = JSON.parse(raw);
-  if (Date.now() - savedAt >= keepMs()) {
+  if (!raw.startsWith('{')) return { token: raw, savedAt: Date.now() }; // before 0.3.4: its 24 h start now
+  return JSON.parse(raw) as Auth;
+}
+
+async function getAuth(ctx: vscode.ExtensionContext, origin?: string): Promise<Auth | undefined> {
+  const auth = await readAuth(ctx);
+  if (!auth) return;
+  if (Date.now() - auth.savedAt >= keepMs()) {
     await ctx.secrets.delete(TOKEN);
     return;
   }
-  if (origin && !savedOrigin) await ctx.secrets.store(TOKEN, JSON.stringify({ token, savedAt, origin })); // unbound: bound to the first app it is sent to
-  if (!origin || !savedOrigin || savedOrigin === origin) return token;
+  if (origin && !auth.origin) {
+    auth.origin = origin;
+    await ctx.secrets.store(TOKEN, JSON.stringify(auth));
+  }
+  if (!origin || !auth.origin || auth.origin === origin) return auth;
+}
+
+async function getToken(ctx: vscode.ExtensionContext, origin?: string): Promise<string | undefined> {
+  return (await getAuth(ctx, origin))?.token;
 }
 
 /** Endpoints run in the last keepRequestsHours, newest first. */
@@ -105,62 +120,103 @@ export async function forgetAll(ctx: vscode.ExtensionContext) {
   baselines.clear();
 }
 
-const sample = (type: string): unknown =>
-  /^(string|char)\??$/.test(type) ? ''
-  : /^(int|long|short|byte|uint|ulong|decimal|double|float)\??$/.test(type) ? 0
+const sample = (type: string, name = ''): unknown =>
+  /email/i.test(name) ? 'dev@example.com'
+  : /pass(word)?/i.test(name) ? 'Password1!'
+  : /user(name)?|login/i.test(name) ? 'dev'
+  : /^(string|char)\??$/.test(type) ? 'text'
+  : /^(int|long|short|byte|uint|ulong|decimal|double|float)\??$/.test(type) ? 1
   : /^bool\??$/.test(type) ? false
   : /^Guid\??$/.test(type) ? '00000000-0000-0000-0000-000000000000'
   : /^Date(Time|TimeOffset)\??$/.test(type) ? new Date().toISOString()
   : /\[\]\??$|^(I?List|IEnumerable|I?Collection|IReadOnly\w*|HashSet)</.test(type) ? []
   : null;
 
-/** Example JSON for a C# action's body parameter, built from its record/class properties. */
-async function exampleBody(entry: EntryPoint) {
-  const node = await resolveEntry(entry);
-  const params = node?.uri.endsWith('.cs') ? node.code.slice(0, node.code.indexOf(')') + 1) : '';
-  const type = [...params.matchAll(/([A-Z]\w*)\??\s+\w+\s*[,)=]/g)]
-    .map((m) => m[1])
-    .find((t) => !/^I[A-Z]/.test(t) && !/^(CancellationToken|HttpContext|HttpRequest|ClaimsPrincipal|IFormFile|Guid|DateTime\w*|String)$/.test(t));
-  if (!type) return '{}';
-  const [sym] = ((await vscode.commands.executeCommand<vscode.SymbolInformation[]>('vscode.executeWorkspaceSymbolProvider', type)) ?? []).filter(
-    (s) => s.name === type,
-  );
-  if (!sym) return '{}';
-  const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(sym.location.uri));
-  const fields: [string, string][] = [];
-  // record TransferRequest(string From, string To, int Amount)
+const jsonName = (chunk: string, fallback: string) => chunk.match(/JsonPropertyName\(\s*"([^"]+)"/)?.[1] ?? fallback[0].toLowerCase() + fallback.slice(1);
+
+async function typeSource(type: string) {
+  const [sym] = ((await vscode.commands.executeCommand<vscode.SymbolInformation[]>('vscode.executeWorkspaceSymbolProvider', type)) ?? []).filter((s) => s.name === type);
+  return sym ? new TextDecoder().decode(await vscode.workspace.fs.readFile(sym.location.uri)) : '';
+}
+
+async function shapeOf(type: string, depth: number): Promise<unknown> {
+  const simple = sample(type);
+  if (simple !== null || depth > 2) return simple;
+  const text = await typeSource(type);
+  if (!text) return {};
+  if (new RegExp(`enum\\s+${type}\\b`).test(text)) return 0;
+  const fields: [string, string, string][] = [];
   const positional = text.match(new RegExp(`record\\s+(?:class\\s+|struct\\s+)?${type}\\s*\\(([^)]*)\\)`));
   for (const p of positional?.[1].split(',') ?? []) {
     const m = p.trim().match(/([\w<>?[\]]+)\s+(\w+)(?:\s*=.*)?$/);
-    if (m) fields.push([m[1], m[2]]);
+    if (m) fields.push([m[1], m[2], jsonName(p, m[2])]);
   }
-  // class/record body: public string Name { get; set; }
   const decl = text.search(new RegExp(`\\b(?:class|record|struct)\\s+${type}\\b`));
   const open = text.indexOf('{', decl);
   const semi = text.indexOf(';', decl);
   if (open > 0 && (semi < 0 || open < semi)) {
-    let depth = 0;
+    let d = 0;
     for (let i = open; i < text.length; i++) {
-      if (text[i] === '{') depth++;
-      if (text[i] === '}' && --depth === 0) {
-        for (const m of text.slice(open, i).matchAll(/public\s+(?:required\s+)?([\w<>?,[\]]+)\s+(\w+)\s*\{\s*(?:get|init|set)/g)) fields.push([m[1], m[2]]);
+      if (text[i] === '{') d++;
+      if (text[i] === '}' && --d === 0) {
+        for (const m of text.slice(open, i).matchAll(/(?:\[[^\]]*JsonPropertyName\(\s*"([^"]+)"\)[^\]]*\]\s*)?public\s+(?:required\s+)?([\w<>?,[\]]+)\s+(\w+)\s*\{\s*(?:get|init|set)/g))
+          fields.push([m[2], m[3], m[1] ?? m[3][0].toLowerCase() + m[3].slice(1)]);
         break;
       }
     }
   }
-  return JSON.stringify(Object.fromEntries(fields.map(([t, n]) => [n[0].toLowerCase() + n.slice(1), sample(t)])));
+  const out: Record<string, unknown> = {};
+  for (const [t, n, key] of fields) {
+    const v = sample(t, n);
+    out[key] = v !== null ? v : await shapeOf(t.replace(/\?$/, ''), depth + 1);
+  }
+  return out;
 }
 
-async function guessBaseUrl() {
-  for (const f of await vscode.workspace.findFiles('**/Properties/launchSettings.json', '**/{bin,obj,node_modules}/**', 5)) {
-    const urls = new TextDecoder().decode(await vscode.workspace.fs.readFile(f)).match(/"applicationUrl"\s*:\s*"([^"]+)"/)?.[1].split(';') ?? [];
-    const url = urls.find((u) => u.startsWith('http:')) ?? urls[0];
-    if (url) return url;
+/** Example JSON for a C# action's body parameter, built from its record/class properties. */
+export async function exampleBody(entry: EntryPoint) {
+  const node = await resolveEntry(entry);
+  const src = node?.code ?? '';
+  const params = node?.uri.endsWith('.cs') ? src.slice(0, src.indexOf(')') + 1) : '';
+  const type = [...params.matchAll(/(?:\[(?![^\]]*(?:FromQuery|FromRoute|FromHeader|FromServices))[^\]]*\]\s*)*([A-Z]\w*)\??\s+\w+\s*[,)=]/g)]
+    .filter((m) => !/\[(?:FromQuery|FromRoute|FromHeader|FromServices)/.test(m[0]))
+    .map((m) => m[1])
+    .find((t) => !/^I[A-Z]/.test(t) && !/^(CancellationToken|HttpContext|HttpRequest|HttpResponse|ClaimsPrincipal|IFormFile|Guid|DateTime\w*|String)$/.test(t));
+  if (!type) return '{}';
+  return JSON.stringify(await shapeOf(type, 0));
+}
+
+const pickUrl = (raw: string) => {
+  const urls = raw.split(';').map((u) => u.trim()).filter(Boolean);
+  return urls.find((u) => u.startsWith('http:')) ?? urls[0];
+};
+
+export async function guessBaseUrl(entry?: EntryPoint) {
+  const files = await vscode.workspace.findFiles('**/Properties/launchSettings.json', '**/{bin,obj,node_modules}/**', 20);
+  const here = entry?.uri?.fsPath ? dirname(entry.uri.fsPath) : '';
+  const ordered = [...files].sort((a, b) => Number(here.startsWith(dirname(dirname(b.fsPath)))) - Number(here.startsWith(dirname(dirname(a.fsPath)))));
+  for (const f of ordered) {
+    const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(f)).replace(/^\s*\/\/.*$/gm, '');
+    try {
+      const json = JSON.parse(text) as { profiles?: Record<string, { commandName?: string; applicationUrl?: string; environmentVariables?: Record<string, string> }>; iisSettings?: { iisExpress?: { applicationUrl?: string; sslPort?: number } } };
+      const profiles = Object.values(json.profiles ?? {});
+      const proj = profiles.find((p) => p.commandName === 'Project') ?? profiles[0];
+      const url = pickUrl(proj?.applicationUrl ?? proj?.environmentVariables?.ASPNETCORE_URLS ?? json.iisSettings?.iisExpress?.applicationUrl ?? '');
+      if (url) return url.replace(/\/$/, '');
+      if (json.iisSettings?.iisExpress?.sslPort) return `https://localhost:${json.iisSettings.iisExpress.sslPort}`;
+    } catch {
+      const url = pickUrl(text.match(/"applicationUrl"\s*:\s*"([^"]+)"/)?.[1] ?? '');
+      if (url) return url.replace(/\/$/, '');
+    }
+  }
+  for (const f of await vscode.workspace.findFiles('**/.vscode/launch.json', '**/node_modules/**', 5)) {
+    const url = pickUrl(new TextDecoder().decode(await vscode.workspace.fs.readFile(f)).match(/ASPNETCORE_URLS"\s*:\s*"([^"]+)"/)?.[1] ?? '');
+    if (url) return url.replace(/\/$/, '');
   }
   return 'http://localhost:5000';
 }
 
-export const isHttp = (e: EntryPoint) => /^(GET|POST|PUT|DELETE|PATCH) \//.test(e.label);
+export const isHttp = (e: EntryPoint) => /^(GET|POST|PUT|DELETE|PATCH|HEAD) \//.test(e.label);
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', 'host.docker.internal']);
 const ALLOWED_VERBS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const MAX_RES_BYTES = 2 * 1024 * 1024;
@@ -172,7 +228,7 @@ const parseLocal = (raw: string) => {
     return undefined;
   }
 };
-const authRoute = /(^|\/)(auth|login|sign[-_]?in|token|session|register|refresh)(\/|\?|$)/i;
+const authRoute = /(^|\/)(auth|login|sign[-_]?in|token|session|register|refresh|connect\/token|identity|account\/login)(\/|\?|$)/i;
 
 /** Run bar for a diagram that starts at an HTTP endpoint: what was sent last time (and its answer), else defaults (route values = 1, example body). */
 export async function targetFor(ctx: vscode.ExtensionContext, entry: EntryPoint): Promise<{ request: TestRequest; result?: RunResult } | undefined> {
@@ -180,7 +236,9 @@ export async function targetFor(ctx: vscode.ExtensionContext, entry: EntryPoint)
   const saved = (await loadSaved(ctx))[entry.label];
   if (saved) return { request: saved.request, result: saved.result };
   const [verb, route] = entry.label.split(' ');
-  const base: string = ctx.workspaceState.get('flowlens.baseUrl') ?? (await guessBaseUrl());
+  const guessed = await guessBaseUrl(entry);
+  const last = ctx.workspaceState.get<string>('flowlens.baseUrl');
+  const base = guessed !== 'http://localhost:5000' ? guessed : (last ?? guessed);
   const body = /^(POST|PUT|PATCH)$/.test(verb) ? await exampleBody(entry) : '';
   return { request: { label: entry.label, verb, url: base.replace(/\/$/, '') + route.replace(/\{[^}]+\}|:\w+/g, '1'), body, times: 1 } };
 }
@@ -195,16 +253,56 @@ export function describeToken(token: string | undefined): TokenState {
   return { preview: token.length > 16 ? `${token.slice(0, 6)}…${token.slice(-4)}` : '•'.repeat(token.length), exp };
 }
 
-export const tokenState = async (ctx: vscode.ExtensionContext, full = false) => {
-  const token = await getToken(ctx);
+export const tokenState = async (ctx: vscode.ExtensionContext, full = false): Promise<TokenState> => {
+  const auth = await getAuth(ctx);
+  const token = auth?.token;
+  if (!token && auth?.cookie) return { preview: 'cookie', full: full ? auth.cookie : undefined };
   return { ...describeToken(token), full: full ? token : undefined };
 };
 
 export const saveToken = async (ctx: vscode.ExtensionContext, token: string, origin?: string) => {
   token = token.trim().replace(/^Bearer\s+/i, '');
-  const bound = origin ?? ctx.workspaceState.get<string>('flowlens.baseUrl');
-  await (token ? ctx.secrets.store(TOKEN, JSON.stringify({ token, savedAt: Date.now(), ...(bound && { origin: bound }) })) : ctx.secrets.delete(TOKEN));
+  const prev = (await readAuth(ctx)) ?? { savedAt: Date.now() };
+  const bound = origin ?? prev.origin ?? ctx.workspaceState.get<string>('flowlens.baseUrl');
+  await (token || prev.cookie
+    ? ctx.secrets.store(TOKEN, JSON.stringify({ ...prev, token: token || undefined, savedAt: Date.now(), ...(bound && { origin: bound }) }))
+    : ctx.secrets.delete(TOKEN));
 };
+
+const saveCookie = async (ctx: vscode.ExtensionContext, cookie: string, origin: string) => {
+  const prev = (await readAuth(ctx)) ?? { savedAt: Date.now() };
+  await ctx.secrets.store(TOKEN, JSON.stringify({ ...prev, cookie, savedAt: Date.now(), origin }));
+};
+
+export const findJwt = (text: string) => text.match(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/)?.[0];
+
+export function createdHint(statusLine: string, headers: string, body: string) {
+  if (!/^20[01]/.test(statusLine)) return;
+  const loc = headers.match(/^location:\s*(\S+)/im)?.[1];
+  if (loc) return redactText(loc.replace(/([?&][^=&#]+)=[^&#]*/g, '$1=?'));
+  const id = body.match(/"(?:id|Id)"\s*:\s*"?([\w-]+)"?/)?.[1];
+  if (id) return id;
+}
+
+async function appFetch(url: string, init: RequestInit) {
+  if (!url.startsWith('https:')) return fetch(url, init);
+  const u = new URL(url);
+  const { request } = await import('node:https');
+  return new Promise<Response>((resolve, reject) => {
+    const req = request(
+      { hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: init.method, headers: init.headers as Record<string, string>, rejectUnauthorized: false },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c as Buffer));
+        res.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode, statusText: res.statusMessage, headers: res.headers as Record<string, string> })));
+      },
+    );
+    req.on('error', reject);
+    init.signal?.addEventListener('abort', () => req.destroy());
+    if (typeof init.body === 'string') req.write(init.body);
+    req.end();
+  });
+}
 
 /** Sends the last test request again and shows what got faster or slower. */
 export async function replay(ctx: vscode.ExtensionContext, ui: RunUi) {
@@ -217,8 +315,8 @@ export async function replay(ctx: vscode.ExtensionContext, ui: RunUi) {
 
 const failed = (summary: string): RunResult => ({ summary, ok: false, body: '', headers: '', sent: '', recorded: false });
 
-/** Sends the request `times` times with its own trace ids, waits for the recordings, opens the averaged flow. */
-export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: RunUi) {
+/** Sends the request `times` times with its own trace ids, waits for the recordings, opens the averaged flow. Every run lands in History. */
+export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: RunUi, agent = false) {
   if (vscode.workspace.isTrusted === false) return ui.result(failed('FlowLens will not send requests in an untrusted folder.'));
   const parsed = parseLocal(req.url);
   if (!parsed) return ui.result(failed('FlowLens only sends test requests to your own machine (localhost).'));
@@ -233,8 +331,10 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
   if (!(await ui.record())) return ui.result(failed('Recording could not start — see Output → FlowLens.'));
   const ids: string[] = [];
   const statuses = new Map<number, number>();
-  let token = await getToken(ctx, origin);
-  const withToken = describeToken(token).preview;
+  const auth = await getAuth(ctx, origin);
+  let token = auth?.token;
+  let cookie = auth?.cookie;
+  const withToken = describeToken(token).preview || (cookie ? 'cookie' : undefined);
   let error = '';
   let took = 0;
   let body = '';
@@ -249,12 +349,21 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
         const traceId = randomBytes(16).toString('hex');
         const sent: Record<string, string> = { traceparent: `00-${traceId}-${randomBytes(8).toString('hex')}-01`, 'content-type': 'application/json' };
         if (token) sent.authorization = `Bearer ${token}`;
+        if (cookie) sent.cookie = cookie;
         const t = Date.now();
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), 30_000);
         const onCancel = cancel.onCancellationRequested?.(() => ac.abort());
         try {
-          const res = await fetch(req.url, { method: req.verb, headers: sent, body: req.body || undefined, redirect: 'manual', signal: ac.signal });
+          let res: Response;
+          try {
+            res = await appFetch(req.url, { method: req.verb, headers: sent, body: req.body || undefined, redirect: 'manual', signal: ac.signal });
+          } catch (httpsErr) {
+            if (!req.url.startsWith('https:')) throw httpsErr;
+            const httpUrl = req.url.replace(/^https:/, 'http:');
+            res = await fetch(httpUrl, { method: req.verb, headers: sent, body: req.body || undefined, redirect: 'manual', signal: ac.signal });
+            req = { ...req, url: httpUrl };
+          }
           let text = '';
           if (res.body) {
             const reader = res.body.getReader();
@@ -280,12 +389,20 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
             body = text.slice(0, 20000);
           }
           headers = [`${res.status} ${res.statusText}`, ...[...res.headers].map(([k, v]) => `${k}: ${v}`)].join('\n');
-          // A login/auth endpoint answered with a JWT: keep it for this origin's endpoints only.
-          const jwt = res.ok && authRoute.test(parsed.pathname) ? text.match(/"(?:access_?token|id_?token|token|jwt)"\s*:\s*"([\w-]+\.[\w-]+\.[\w-]+)"/i)?.[1] : undefined;
-          if (jwt && jwt !== token) {
-            token = jwt;
-            grabbed = true;
-            await saveToken(ctx, jwt, origin);
+          // A login/auth endpoint answered with a JWT or cookie: keep it for this origin's endpoints only.
+          if (res.ok && authRoute.test(parsed.pathname)) {
+            const jwt = findJwt(text);
+            if (jwt && jwt !== token) {
+              token = jwt;
+              grabbed = true;
+              await saveToken(ctx, jwt, origin);
+            }
+            const jar = (typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') ?? '']).map((c) => c.split(';')[0]).filter(Boolean).join('; ');
+            if (jar) {
+              cookie = jar;
+              grabbed = true;
+              await saveCookie(ctx, jar, origin);
+            }
           }
           took += Date.now() - t;
           statuses.set(res.status, (statuses.get(res.status) ?? 0) + 1);
@@ -306,24 +423,28 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
   if (error) {
     const safeErr = redactText(error);
     log.error(`test request ${req.verb} ${logged} failed: ${safeErr}`);
-    ui.result(failed(`Couldn't reach ${origin} — is the app running? (${safeErr})`));
+    const unreachable = failed(`Couldn't reach ${origin} — is the app running? (${safeErr})`);
+    ui.result(unreachable);
+    await saveRun(ctx, req, [], unreachable, 0, agent).catch((e) => log.warn(`saving the run to history failed: ${e}`));
     const choice = await vscode.window.showErrorMessage(
-      `FlowLens: couldn't reach ${logged} (${safeErr}). Is the app running${req.url.startsWith('https') ? ' (try its http:// address)' : ''}? .NET apps can also run in memory, no server or login needed.`,
+      `FlowLens: couldn't reach ${logged} (${safeErr}). Is the app running${req.url.startsWith('https') ? ' (try its http:// address)' : ''}? Start it in a new editor terminal.`,
+      'Open terminal',
       'Copy .NET in-memory test',
     );
-    if (choice) {
+    if (choice === 'Open terminal') vscode.commands.executeCommand('workbench.action.terminal.new');
+    if (choice === 'Copy .NET in-memory test') {
       await vscode.env.clipboard.writeText(inMemoryTest(req.verb, parsed.pathname + parsed.search, req.body));
       vscode.window.showInformationMessage('FlowLens: test copied — see the comments at the top for the 3 setup commands.');
     }
     return;
   }
 
-  // Exporters send in batches (≈5 s); wait for every call's recording.
-  for (let waited = 0; waited < 15000 && ids.some((id) => !traces.has(id)); waited += 500) {
-    await sleep(500);
-    if (waited >= 2000) await pullSpans(ids.filter((id) => !traces.has(id))); // the app may have been started in another window
+  // Hook batches every 500 ms; wait for every call's recording.
+  for (let waited = 0; waited < 8000 && ids.some((id) => !traces.has(id)); waited += 250) {
+    await sleep(250);
+    if (waited >= 1500) await pullSpans(ids.filter((id) => !traces.has(id))); // the app may have been started in another window
   }
-  await sleep(1000); // late child spans
+  await sleep(500); // late child spans
   await pullSpans(ids); // parts from other services, recorded in their own windows
   const runs = ids.filter((id) => traces.has(id)).map((id) => traces.get(id)!);
   const before = baselines.get(req.label);
@@ -332,7 +453,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     summary: [
       `${[...statuses].map(([s, n]) => `${n}× ${s}`).join(', ')} · avg ${(took / Math.max(1, ids.length)).toFixed(0)} ms`,
       withToken ? 'with token' : 'without token',
-      grabbed && '🔑 login token saved',
+      grabbed && '🔑 login saved',
       runs.length && before && '(+/−) = vs last run',
     ]
       .filter(Boolean)
@@ -340,9 +461,10 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     ok: [...statuses.keys()].every((s) => s < 400),
     body,
     headers,
-    sent: `${req.verb} ${req.url}\n${withToken ? `authorization: Bearer ${withToken}\n` : ''}${req.body ? `\n${req.body}` : ''}`,
+    sent: `${req.verb} ${req.url}\n${token ? `authorization: Bearer ${describeToken(token).preview}\n` : ''}${cookie ? 'cookie: [saved]\n' : ''}${req.body ? `\n${req.body}` : ''}`,
     recorded: runs.length > 0,
     needsToken,
+    created: createdHint(headers.split('\n')[0] ?? '', headers, body),
   };
   log.info(`test request ${req.verb} ${logged}: ${result.summary}, ${runs.length} recorded`);
   await storeSaved(ctx, { ...(await loadSaved(ctx)), [req.label]: { request: req, result, savedAt: Date.now() } });
@@ -350,7 +472,9 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     const flow = await traceFlow(runs, before);
     baselines.set(req.label, timings(flow));
     ui.show(flow, req);
-    await saveRun(ctx, req.label, runs, result.ok).catch((e) => log.warn(`saving the run to history failed: ${e}`));
   }
+  await saveRun(ctx, req, runs, result, took / Math.max(1, ids.length), agent).catch((e) => log.warn(`saving the run to history failed: ${e}`));
   ui.result(result);
+  if (needsToken && !token && !cookie)
+    vscode.window.showInformationMessage('FlowLens: this endpoint needs login. ▶ Run the login endpoint first, or paste a token under 🔑.');
 }

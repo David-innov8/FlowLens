@@ -27,9 +27,22 @@ export type RunResult = {
   sent: string; // what was sent (token shortened); empty = nothing reached the app
   recorded: boolean;
   needsToken?: boolean; // got 401/403
+  created?: string; // id or Location after a create, so a follow-up GET can use it
 };
-/** A recorded run kept in .flowlens/runs for before/after (no tokens or bodies). */
-export type HistoryItem = { id: string; label: string; at: number; ok: boolean; runs: number; ms: number; sql: number; commit?: string; changed?: boolean };
+/** A run kept in encrypted editor storage for before/after; agent = sent by an AI agent through flowlens_run. */
+export type HistoryItem = {
+  id: string;
+  label: string;
+  at: number;
+  ok: boolean;
+  runs: number;
+  ms: number;
+  sql: number;
+  commit?: string;
+  changed?: boolean;
+  recorded?: boolean; // false = the app answered but sent no recording (undefined in runs saved before 0.3.8)
+  agent?: boolean;
+};
 export type TokenState = { preview?: string; exp?: number; full?: string }; // exp: ms since 1970; full only after "Show"
 
 export type CallEdge = {

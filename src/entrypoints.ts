@@ -12,7 +12,7 @@ export type EntryPoint = {
 
 // Annotation above a method (or above a class, where it sets the route prefix): [verb, route].
 const annotations = [
-  /\[Http(Get|Post|Put|Delete|Patch)(?:\(\s*"([^"]*)")?/, // ASP.NET
+  /\[Http(Get|Post|Put|Delete|Patch|Head)(?:\(\s*"([^"]*)")?/, // ASP.NET
   /\[(Route)\(\s*"([^"]*)"/, // ASP.NET
   /@(Get|Post|Put|Delete|Patch|Request)Mapping(?:\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)")?/, // Spring
   /@\w+\.(get|post|put|delete|patch|route|api_route)\(\s*['"]([^'"]*)['"]/, // Flask, FastAPI
@@ -23,7 +23,7 @@ const annotations = [
 ];
 // Route or consumer registration call: [verb, route], handler expression follows the match.
 const routeCalls = [
-  /\.Map(Get|Post|Put|Delete|Patch)\(\s*"([^"]*)"\s*,\s*/, // ASP.NET minimal APIs
+  /\.Map(Get|Post|Put|Delete|Patch|Head)\(\s*"([^"]*)"\s*,\s*/, // ASP.NET minimal APIs
   /\.(HandleFunc|Handle|Get|Post|Put|Delete|Patch|GET|POST|PUT|DELETE|PATCH|get|post|put|delete|patch|all)\(\s*['"`]((?:[A-Z]+ )?\/[^'"`]*)['"`]\s*,\s*/, // Go, Express
   /\.(BasicConsume|QueueSubscribe)\(\s*['"`]([^'"`]+)['"`]\s*,\s*/, // RabbitMQ, NATS
 ];
@@ -37,7 +37,7 @@ const methodName = /(\w+)\s*(?:<[^>()]*>)?\s*\(/;
 const isQueue = /^(CapSubscribe|Topic|ServiceBusTrigger|QueueTrigger|RabbitMQTrigger|RabbitListener|KafkaListener|BasicConsume|QueueSubscribe)$/;
 const isJob = /^(TimerTrigger|Scheduled|task|shared_task)$/;
 const label = (verb: string, route: string) =>
-  isQueue.test(verb) ? `QUEUE ${route}` : isJob.test(verb) ? `JOB ${route}` : `${/^(get|post|put|delete|patch)$/i.test(verb) ? verb.toUpperCase() + ' ' : ''}${route}`;
+  isQueue.test(verb) ? `QUEUE ${route}` : isJob.test(verb) ? `JOB ${route}` : `${/^(get|post|put|delete|patch|head)$/i.test(verb) ? verb.toUpperCase() + ' ' : ''}${route}`;
 const joinRoute = (...parts: (string | undefined)[]) => {
   const route = parts.filter(Boolean).join('/').replace(/\/+/g, '/');
   return /^([A-Z]+ )?\//.test(route) ? route : '/' + route;
@@ -59,15 +59,18 @@ export async function findEntryPoints(only?: vscode.Uri): Promise<EntryPoint[]> 
     let isHub = false;
     let isWorker = false;
     let consumer = '';
+    let group = '';
 
     lines.forEach((text, i) => {
+      const mapped = text.match(/\.MapGroup\(\s*"([^"]*)"/);
+      if (mapped) group = mapped[1];
       const c = text.match(classDecl);
       if (c) {
         cls = c[1];
         isHub = /:\s*Hub(?:\b|<)/.test(text);
         isWorker = /:\s*[^{]*\b(?:BackgroundService|IHostedService|IJob)\b/.test(text);
         consumer = text.match(/:\s*[^{]*\bI(?:Consumer|HandleMessages)<\s*(\w+)\s*>/)?.[1] ?? '';
-        prefix = pendingPrefix.replace('[controller]', cls.replace(/Controller$/, ''));
+        prefix = pendingPrefix.replace(/\[controller\]/gi, cls.replace(/Controller$/i, ''));
         pendingPrefix = '';
       }
 
@@ -108,7 +111,7 @@ export async function findEntryPoints(only?: vscode.Uri): Promise<EntryPoint[]> 
         const start = m.index! + m[0].length;
         const handler = text.slice(start).match(handlerName)?.[0];
         entries.push({
-          label: label(m[1], isQueue.test(m[1]) ? m[2] : joinRoute(m[2])),
+          label: label(m[1], isQueue.test(m[1]) ? m[2] : joinRoute(group, m[2])),
           description: handler ?? '(inline handler)',
           uri,
           pos: new vscode.Position(i, start + (handler ? handler.lastIndexOf('.') + 1 : 0)),
@@ -129,7 +132,9 @@ export async function findEntryPoints(only?: vscode.Uri): Promise<EntryPoint[]> 
       const name = lines[j].match(methodName);
       if (!name || entries.some((e) => e.uri === uri && e.pos.line === j)) return;
       const desc = cls ? `${cls}.${name[1]}` : name[1];
-      const target = annotation && (isQueue.test(annotation[1]) ? annotation[2] : isJob.test(annotation[1]) ? annotation[2] || desc : joinRoute(prefix, annotation[2]));
+      const raw = annotation?.[2];
+      const joined = annotation && (isQueue.test(annotation[1]) ? annotation[2] : isJob.test(annotation[1]) ? annotation[2] || desc : joinRoute(prefix, raw));
+      const target = typeof joined === 'string' ? joined.replace(/\[action\]/gi, name[1]) : joined;
       entries.push({
         label: annotation ? label(annotation[1], target!) : `gRPC ${desc}`,
         description: desc,

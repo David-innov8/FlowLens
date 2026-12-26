@@ -895,9 +895,11 @@ function Flow() {
                       <div
                         key={r.id}
                         onClick={() => {
+                          awaiting.current = true; // open its response (what was sent and answered) when it lands
                           vscode.postMessage({ type: 'history:open', id: r.id });
                           setShowHistory(false);
                         }}
+                        title={r.agent ? 'Sent by an AI agent (flowlens_run)' : undefined}
                       >
                         <input
                           type="checkbox"
@@ -905,9 +907,11 @@ function Flow() {
                           onClick={(e) => e.stopPropagation()}
                           onChange={(e) => setTicked(e.target.checked ? [...ticked.slice(-1), r.id] : ticked.filter((t) => t !== r.id))}
                         />{' '}
+                        {r.agent && '🤖 '}
                         <b>{r.label}</b>{' '}
                         <span className={r.ok ? 'hint' : 'bad'}>
-                          {new Date(r.at).toLocaleString()} · {r.ms} ms · {r.sql} SQL{r.commit ? ` · ${r.commit}${r.changed ? '*' : ''}` : ''}
+                          {new Date(r.at).toLocaleString()} · {r.ms} ms · {r.recorded === false ? 'not recorded' : `${r.sql} SQL`}
+                          {r.commit ? ` · ${r.commit}${r.changed ? '*' : ''}` : ''}
                         </span>
                       </div>
                     ))}

@@ -44,6 +44,7 @@ static class Recorder
     static readonly ConcurrentQueue<Span> Queue = new();
     static readonly ConcurrentDictionary<string, bool> AppFile = new();
     static readonly ConcurrentDictionary<Guid, Span> Commands = new();
+    static readonly AsyncLocal<int> EfDepth = new();
     static string host = "", path = "/v1/traces", service = "";
     static int port;
     static Timer? timer;
@@ -74,6 +75,8 @@ static class Recorder
                 l.Subscribe(new Observer<KeyValuePair<string, object?>>(HttpOut), n => n.StartsWith("System.Net.Http.HttpRequestOut"));
             if (l.Name == "Microsoft.EntityFrameworkCore")
                 l.Subscribe(new Observer<KeyValuePair<string, object?>>(EfCore), n => n.EndsWith("CommandExecuting") || n.EndsWith("CommandExecuted") || n.EndsWith("CommandError"));
+            if (l.Name is "SqlClientDiagnosticListener" or "Microsoft.Data.SqlClient")
+                l.Subscribe(new Observer<KeyValuePair<string, object?>>(SqlClient), n => n.Contains("WriteCommand"));
         }));
         timer = new Timer(_ => Flush(), null, 500, 500);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => Flush();
@@ -153,6 +156,7 @@ static class Recorder
         if (Prop(e.Value, "CommandId") is not Guid id) return;
         if (e.Key.EndsWith("CommandExecuting"))
         {
+            EfDepth.Value++;
             if (Prop(e.Value, "Command") is not DbCommand cmd || cmd.GetType().Namespace?.StartsWith("Npgsql") == true) return;
             if (Commands.Count >= 1000) Commands.Clear();
             var parent = Activity.Current;
@@ -170,6 +174,34 @@ static class Recorder
         {
             s.End = DateTime.UtcNow;
             if (e.Key.EndsWith("CommandError")) s.Error = (Prop(e.Value, "Exception") as Exception)?.Message ?? "error";
+            if (Queue.Count < 5000) Queue.Enqueue(s);
+        }
+        if (!e.Key.EndsWith("CommandExecuting") && EfDepth.Value > 0) EfDepth.Value--;
+    }
+
+    /// <summary>Dapper and raw SqlCommand: SQL Server client events (EF Core already records its own).</summary>
+    static void SqlClient(KeyValuePair<string, object?> e)
+    {
+        if (EfDepth.Value > 0 || Prop(e.Value, "OperationId") is not Guid id) return;
+        if (e.Key.Contains("Before"))
+        {
+            if (Prop(e.Value, "Command") is not DbCommand cmd) return;
+            if (Commands.Count >= 1000) Commands.Clear();
+            var parent = Activity.Current;
+            Commands[id] = new Span
+            {
+                TraceId = (parent?.TraceId ?? ActivityTraceId.CreateRandom()).ToHexString(),
+                SpanId = ActivitySpanId.CreateRandom().ToHexString(),
+                ParentId = parent?.SpanId.ToHexString() ?? "",
+                Name = cmd.Connection?.Database is { Length: > 0 } db ? db : "SQL",
+                Start = DateTime.UtcNow,
+                Tags = [new("db.query.text", cmd.CommandText), new("db.system", "mssql"), new("flowlens.stack", Stack())],
+            };
+        }
+        else if (Commands.TryRemove(id, out var s))
+        {
+            s.End = DateTime.UtcNow;
+            if (e.Key.Contains("Error")) s.Error = (Prop(e.Value, "Exception") as Exception)?.Message ?? "error";
             if (Queue.Count < 5000) Queue.Enqueue(s);
         }
     }

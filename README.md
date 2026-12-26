@@ -41,11 +41,12 @@ Debugging in Cursor: Microsoft's C# debugger is licensed for VS Code only; use C
 
 Without recording, ▶ Run still shows the response and the code diagram, but no per-box times, red boxes, ⚠ warnings or player: FlowLens can only time the whole request from outside. The Run bar then says *No recording arrived*.
 
-**.NET 8+ — nothing to set up.** Start (or restart) your app in a **new** terminal of the editor, or with the debugger. FlowLens puts `DOTNET_STARTUP_HOOKS` in the editor's terminals and .NET debug sessions; .NET then loads FlowLens's small recorder (`dist/agent`, no NuGet packages) before your app starts. It records requests (route, status, errors), SQL (Npgsql, and EF Core for other databases), outgoing HTTP and your own `ActivitySource`s, plus which of your methods led to each SQL/HTTP call — those methods become boxes showing their time in SQL/HTTP, and the request box shows its own time "in code". Terminals opened before FlowLens started need a restart (the editor marks them). Turn off with `"flowlens.recording.autoAttach": false`. Not used when a project targets .NET 7 or older (see `FlowLens: Show Log`).
+**.NET 8+ — nothing to set up.** Install a C# extension with call hierarchy, open a **new** terminal, start the API (`dotnet run`, `dotnet watch`, or F5). FlowLens puts `DOTNET_STARTUP_HOOKS` in the editor's terminals and .NET debug sessions (and keeps any hook you already use). .NET then loads FlowLens's small recorder (`dist/agent`, no NuGet packages) before your app starts. It records requests (route, status, errors), SQL (Npgsql, EF Core, and SQL Server / Dapper), outgoing HTTP and your own `ActivitySource`s, plus which of your methods led to each SQL/HTTP call. Terminals opened before FlowLens started need a restart. Class libraries on older TFMs do not turn auto-record off. Turn off with `"flowlens.recording.autoAttach": false`. A runnable app on .NET 7 or older still needs Copy Recording Setup.
 
 Apps in Docker, on another machine or in other languages send OTLP over HTTP to `http://localhost:4318`. Run `FlowLens: Copy Recording Setup` and pick your language:
 
 - **.NET** — paste into `Program.cs` (adds one span per MediatR handler and SQL spans). Postgres: `Npgsql.OpenTelemetry` + `.AddNpgsql()` instead of the EF Core line.
+- **.NET in Docker** — Copy Setup → .NET in Docker: bind the receiver to `0.0.0.0` with a token, then point the container at `host.docker.internal:4318`.
 - **Go** — `setupFlowLens` + `otelhttp` wrappers; `flowSpan(ctx)` gives a box per function.
 - **Node.js** — no code changes: start the app with `--require @opentelemetry/auto-instrumentations-node/register`.
 

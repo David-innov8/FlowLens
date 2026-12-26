@@ -199,14 +199,23 @@ export async function traceFlow(runs: Span[][], baseline?: Map<string, number>):
   };
 }
 
-/** FlowLens's .NET hook is built for .NET 8+; an app or SDK on an older runtime would fail to start with it. */
+/** Shared with MCP so agents can see why auto-record is off. */
+export const attachState = { on: false, reason: '' };
+
+const libraryOnly = (text: string) =>
+  /Sdk\s*=\s*"Microsoft\.NET\.Sdk"/.test(text) &&
+  !/Sdk\s*=\s*"Microsoft\.NET\.Sdk\.Web"/.test(text) &&
+  !/<OutputType>\s*(Exe|WinExe)\s*</i.test(text);
+
+/** FlowLens's .NET hook is built for .NET 8+; an app or SDK on an older runtime would fail to start with it. Class libraries are ignored. */
 export function hookBlocker(csprojs: string[], globalJson = '') {
+  const sdk = Number(globalJson.match(/"version"\s*:\s*"(\d+)\./)?.[1]);
+  if (sdk < 8) return `global.json pins .NET SDK ${sdk}`;
   const old = csprojs
+    .filter((text) => !libraryOnly(text))
     .flatMap((text) => [...text.matchAll(/<TargetFrameworks?>([^<]+)</g)].flatMap((m) => m[1].split(';')))
     .find((tfm) => /^\s*(netcoreapp|net[5-7]\.)/.test(tfm));
   if (old) return `a project targets ${old.trim()}`;
-  const sdk = Number(globalJson.match(/"version"\s*:\s*"(\d+)\./)?.[1]);
-  if (sdk < 8) return `global.json pins .NET SDK ${sdk}`;
 }
 
 /** Average ms per box name, for comparing the next run against this one. */
@@ -297,6 +306,28 @@ func flowSpan(ctx context.Context) (context.Context, trace.Span) {
 }
 `;
 
+export const dockerDotnetSetup = `# FlowLens recording for a .NET app in Docker (the editor hook cannot load inside the container).
+# 1. FlowLens: set "flowlens.recording.host" to "0.0.0.0" and "flowlens.recording.token" to 16+ characters.
+# 2. docker compose: extra_hosts: ["host.docker.internal:host-gateway"]
+# 3. Start recording in the editor, then run the container with OpenTelemetry pointed at the host:
+
+dotnet add package OpenTelemetry.Extensions.Hosting
+dotnet add package OpenTelemetry.Instrumentation.AspNetCore
+dotnet add package OpenTelemetry.Instrumentation.Http
+dotnet add package OpenTelemetry.Exporter.OpenTelemetryProtocol
+
+# Program.cs (Development):
+builder.Services.AddOpenTelemetry().WithTracing(t => t
+    .AddAspNetCoreInstrumentation()
+    .AddHttpClientInstrumentation()
+    .AddOtlpExporter(o =>
+    {
+        o.Endpoint = new Uri("http://host.docker.internal:4318/v1/traces");
+        o.Protocol = OpenTelemetry.Exporter.OtlpExportProtocol.HttpProtobuf;
+        o.Headers = "x-flowlens-token=PASTE_TOKEN_HERE";
+    }));
+`;
+
 export const nodeSetup = `# FlowLens recording setup for Node.js (Express, Fastify, Nest, Koa, pg, mysql, mongodb, http… — no code changes).
 npm install --save-dev @opentelemetry/auto-instrumentations-node
 
@@ -337,7 +368,7 @@ public class FlowLensRuns(WebApplicationFactory<Program> factory) : IClassFixtur
     {
         var client = factory.WithWebHostBuilder(b =>
         {
-            b.UseEnvironment("Development"); // switches on the FlowLens OpenTelemetry setup
+            b.UseEnvironment("Development"); // FlowLens records this if the test is started from the editor (or Copy Recording Setup)
             b.ConfigureServices(s =>
             {
                 s.AddSingleton<IPolicyEvaluator, AllowEveryone>();

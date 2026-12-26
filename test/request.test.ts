@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { compare, listRuns } from '../src/history';
+import { compare, listRuns, loadRawRequest, pruneRuns } from '../src/history';
 import { workspace } from './vscode';
 import { traces } from '../src/otlp';
 import type { EntryPoint } from '../src/entrypoints';
@@ -51,7 +51,7 @@ test('run: login token is saved and sent, 401 asks for a token, every result is 
     await call('POST /login', 'POST', '/login');
     assert.equal(JSON.parse(secrets.get('flowlens.token')!).token, jwt);
     assert.equal(tokenUpdates, 1);
-    assert.match(results[1].summary, /without token · 🔑 login token saved/);
+    assert.match(results[1].summary, /without token · 🔑 login saved/);
     assert.match(results[1].body, /"accessToken": "/); // pretty-printed
     assert.equal(results[1].recorded, true);
 
@@ -102,9 +102,35 @@ test('run: login token is saved and sent, 401 asks for a token, every result is 
     try {
       await run(ctx, { label: 'GET /other', verb: 'GET', url: `http://localhost:${spyPort}/other`, body: '', times: 1 }, ui);
       assert.equal(spyAuth, undefined);
+
+      // An agent's run lands in History with what was sent and answered (secrets redacted, shape kept).
+      const pw = ['hunter', '2'].join('');
+      await run(ctx, { label: 'POST /other', verb: 'POST', url: `http://localhost:${spyPort}/other`, body: `{"password":"${pw}","name":"Ada"}`, times: 1 }, ui, true);
+      const [agentRun] = await listRuns(ctx);
+      assert.deepEqual([agentRun.label, agentRun.agent, agentRun.recorded], ['POST /other', true, true]);
+      assert.equal(agentRun.request?.body, '{"password":[redacted],"name":"Ada"}');
+      assert.match(agentRun.result?.headers ?? '', /^200 /);
+      // …and the exact request (to run it again) for keepRequestsHours only.
+      assert.equal((await loadRawRequest(ctx, agentRun.id))?.body, `{"password":"${pw}","name":"Ada"}`);
+      const now = Date.now;
+      Date.now = () => now() + 25 * 3_600_000;
+      try {
+        assert.equal(await loadRawRequest(ctx, agentRun.id), undefined);
+        await pruneRuns(ctx);
+      } finally {
+        Date.now = now;
+      }
+      assert.equal(await loadRawRequest(ctx, agentRun.id), undefined, 'raw copy deleted after 24 h');
+      assert.equal((await listRuns(ctx))[0].id, agentRun.id, 'redacted run kept');
     } finally {
       spy.close();
     }
+
+    // Nothing answered or recorded: still in History, marked "not recorded".
+    await run(ctx, { label: 'GET /gone', verb: 'GET', url: `http://localhost:${spyPort}/gone`, body: '', times: 1 }, ui, true);
+    const [gone] = await listRuns(ctx);
+    assert.deepEqual([gone.label, gone.recorded, gone.ok, gone.agent], ['GET /gone', false, false, true]);
+    assert.match(gone.result?.summary ?? '', /Couldn't reach/);
 
     // Tampered → dropped, not trusted.
     const b = Buffer.from(blob, 'base64');

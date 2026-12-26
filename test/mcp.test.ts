@@ -40,6 +40,7 @@ test('MCP server: needs the secret, lists runs, gives findings and boxes without
     const notified = await fetch(url, { method: 'POST', body: '{"jsonrpc":"2.0","method":"notifications/initialized"}' });
     assert.equal(notified.status, 202);
     assert.deepEqual((await rpc('tools/list')).tools.map((t: { name: string }) => t.name), [
+      'flowlens_status',
       'flowlens_list_runs',
       'flowlens_get_findings',
       'flowlens_get_box',
