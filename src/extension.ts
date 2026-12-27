@@ -11,8 +11,10 @@ import { aiAllowed, claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from 
 import { closePort, isRecording, isRequest, redact, startRecording, stopRecording, traces } from './otlp';
 import { announce, ask, peers, signReply, verifyPeer } from './windows';
 import { attachState, codeWithRun, dockerDotnetSetup, dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
-import { forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
+import { exampleBody, forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
+import { draftPaths, happyPrompt, type HappyStep } from './paths';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
+import { postBrowser, startBrowser, stopBrowser } from './browser';
 import { afterRun, codeMapOpen, retryResolve, type MapView } from './maps';
 import { csharpVsixUrl, missingTools, tools, type Tool } from './tools';
 import type { CallEdge, Frame, MethodNode, SavedFlow, ThreadStack, ToExtension, ToWebview } from './types';
@@ -27,9 +29,15 @@ const bar = new Map<string, ToWebview>(); // Run bar state (target, last result)
 let shownSession: vscode.DebugSession | undefined;
 let ext: vscode.ExtensionContext;
 let ui: RunUi;
-const post = (msg: ToWebview) => panel?.webview.postMessage(msg);
+const post = (msg: ToWebview) => {
+  panel?.webview.postMessage(msg);
+  postBrowser(msg);
+};
 const toBar = (msg: ToWebview) => {
-  if (msg.type === 'run:target') bar.clear();
+  if (msg.type === 'run:target') {
+    bar.clear();
+    if (happy.some((s) => s.label === msg.request.label)) happyRun = msg.request.label;
+  }
   bar.set(msg.type, msg);
   post(msg);
 };
@@ -41,10 +49,13 @@ let endpoints: Promise<EntryPoint[]> | undefined; // HTTP endpoints for the sear
 let openEndpoint: (e: EntryPoint, keepRun?: boolean) => Promise<void>;
 let beforeRun = async () => true; // set in activate: ask to install language tools so the full code map can be drawn
 let showMap = async (_view: 'code' | 'request') => {};
+let openBrowser = async () => {};
 let codeRoot: MethodNode | undefined;
 let codeEntry: EntryPoint | undefined;
 let requestMap: { flow: SavedFlow; note?: string } | undefined;
 let mapView: MapView = 'code';
+let happy: HappyStep[] = [];
+let happyRun = '';
 let ownPort: number | undefined; // this window's recording port
 let outside = false; // this window also has the shared port for apps outside the editor
 const sendConfig = () => post({ type: 'config', ai: trusted() && aiAllowed(), hide: hidden(), attach: !!hookEnv });
@@ -85,8 +96,23 @@ export function activate(ctx: vscode.ExtensionContext) {
       localResourceRoots: [vscode.Uri.joinPath(ctx.extensionUri, 'dist')],
     });
     panel.webview.html = html(panel.webview, ctx.extensionUri);
-    panel.onDidDispose(() => (panel = undefined));
+    panel.onDidDispose(() => {
+      panel = undefined;
+    });
     panel.webview.onDidReceiveMessage(handle);
+  };
+  const openBlank = () => {
+    if (panel) return panel.reveal();
+    initial = { type: 'graph:blank' };
+    bar.clear();
+    open(initial);
+  };
+  openBrowser = async () => {
+    if (!panel) openBlank();
+    const url = await startBrowser(join(ctx.extensionUri.fsPath, 'dist'), (msg) => void handle(msg, true));
+    await vscode.env.openExternal(vscode.Uri.parse(url));
+    const pick = await vscode.window.showInformationMessage(`FlowLens browser: ${url}`, 'Copy link');
+    if (pick) await vscode.env.clipboard.writeText(url);
   };
   const paintCode = async (keepRun = true) => {
     if (!codeRoot || !requestMap) return openRoot(codeRoot, keepRun);
@@ -347,7 +373,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       mapView = 'request';
       open({ type: 'graph:load', flow, view: 'request', canCode: true }, true);
     },
-    result: (result) => toBar({ type: 'run:result', ...result }),
+    result: (result) => {
+      toBar({ type: 'run:result', ...result });
+      if (!happyRun) return;
+      happy = happy.map((s) => (s.label === happyRun ? { ...s, ok: result.ok, summary: result.summary, needs: result.needsToken ? 'token' : s.needs } : s));
+      happyRun = '';
+      post({ type: 'paths', steps: happy });
+    },
     token: async () => post({ type: 'token:state', ...(await tokenState(ctx)) }),
   };
   // Diagram starts at an HTTP endpoint → fill the Run bar with it (and its last answer).
@@ -432,6 +464,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     log,
     status,
     { dispose: stopRecording },
+    { dispose: stopBrowser },
     { dispose: () => announce(undefined, false) },
     { dispose: () => clearInterval(hourly) },
     { dispose: () => stopMcp(false) }, // other windows still serve agents at the same address
@@ -488,6 +521,8 @@ export function activate(ctx: vscode.ExtensionContext) {
       log.info(`${vscode.workspace.asRelativePath(doc.uri)} saved: refreshed ${moved.length}/${stale.length} boxes`);
       post({ type: 'graph:refresh', moved });
     }),
+    vscode.commands.registerCommand('flowlens.open', () => openBlank()),
+    vscode.commands.registerCommand('flowlens.openBrowser', () => openBrowser().catch((e) => vscode.window.showErrorMessage(`FlowLens: could not open the browser view — ${e}`))),
     vscode.commands.registerCommand('flowlens.showFlow', async (uri?: vscode.Uri, pos?: vscode.Position) => {
       const editor = vscode.window.activeTextEditor;
       known.clear();
@@ -611,18 +646,29 @@ export function activate(ctx: vscode.ExtensionContext) {
   );
 }
 
-async function handle(msg: ToExtension) {
+async function handle(msg: ToExtension, fromBrowser = false) {
   try {
-    await route(msg);
+    await route(msg, fromBrowser);
   } catch (e) {
     log.error(`${msg.type} failed: ${e instanceof Error ? e.stack : e}`);
     vscode.window.showErrorMessage(`FlowLens: ${msg.type} failed — see Output → FlowLens.`);
   }
 }
 
-async function route(msg: ToExtension) {
+async function route(msg: ToExtension, fromBrowser = false) {
   switch (msg.type) {
     case 'ready':
+      if (fromBrowser) {
+        if (initial) postBrowser(initial);
+        bar.forEach(postBrowser);
+        postBrowser({ type: 'config', ai: trusted() && aiAllowed(), hide: hidden(), attach: !!hookEnv });
+        postBrowser({ type: 'token:state', ...(await tokenState(ext)) });
+        postBrowser({
+          type: 'breakpoints:update',
+          breakpoints: sourceBreakpoints().map((b) => ({ uri: b.location.uri.toString(), line: b.location.range.start.line })),
+        });
+        break;
+      }
       if (initial) post(initial);
       bar.forEach(post);
       sendConfig();
@@ -675,6 +721,8 @@ async function route(msg: ToExtension) {
       return;
     case 'view:map':
       return showMap(msg.view);
+    case 'view:browser':
+      return openBrowser();
     case 'endpoints:list': {
       const recent = await recentLabels(ext);
       const list = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).map((e) => ({
@@ -709,12 +757,35 @@ async function route(msg: ToExtension) {
       const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === msg.label);
       return entry && openEndpoint(entry);
     }
+    case 'paths:scan': {
+      const all = await (endpoints ??= findEntryPoints().then((list) => list.filter(isHttp)));
+      happy = draftPaths(
+        await Promise.all(all.map(async (e) => ({ label: e.label, body: /^(POST|PUT|PATCH) /.test(e.label) ? await exampleBody(e).catch(() => '{}') : '' }))),
+      );
+      return post({ type: 'paths', steps: happy });
+    }
+    case 'paths:ask': {
+      if (!happy.length) await route({ type: 'paths:scan' });
+      await vscode.env.clipboard.writeText(happyPrompt(happy));
+      return vscode.window.showInformationMessage('FlowLens: happy-path prompt copied. Paste it in chat for the agent.');
+    }
+    case 'paths:run': {
+      const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === msg.label);
+      if (!entry) return;
+      await openEndpoint(entry);
+      const step = happy.find((s) => s.label === msg.label);
+      if (step?.needs) return vscode.window.showInformationMessage(`FlowLens: fill ${step.needs} for ${msg.label}, then ▶ Run.`);
+      const target = await targetFor(ext, entry);
+      if (!target || !(await beforeRun())) return;
+      happyRun = msg.label;
+      return run(ext, { ...target.request, body: step?.body || target.request.body }, ui);
+    }
     case 'token:set':
       if (!trusted()) break;
       await saveToken(ext, msg.token);
       return ui.token();
     case 'token:reveal':
-      if (!trusted()) break;
+      if (!trusted() || fromBrowser) break;
       return post({ type: 'token:state', ...(await tokenState(ext, true)) });
     case 'copy':
       await vscode.env.clipboard.writeText(msg.text);

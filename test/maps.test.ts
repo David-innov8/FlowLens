@@ -127,3 +127,34 @@ test('diagram still expands the code map root and keeps the map switch wired', (
   assert.match(readFileSync('src/graph.ts', 'utf8'), /provideOutgoingCalls[\s\S]*callsFromCode/);
   assert.match(readFileSync('src/recording.ts', 'utf8'), /export async function codeWithRun/);
 });
+
+test('FlowLens: Open shows a blank diagram without picking an endpoint first', () => {
+  const pkg = readFileSync('package.json', 'utf8');
+  const ext = readFileSync('src/extension.ts', 'utf8');
+  const web = readFileSync('webview/main.tsx', 'utf8');
+  assert.match(pkg, /"command": "flowlens\.open"/);
+  assert.match(ext, /registerCommand\('flowlens\.open'/);
+  assert.match(ext, /graph:blank/);
+  assert.doesNotMatch(ext, /flowlens\.open[\s\S]{0,80}openRoot|flowlens\.open[\s\S]{0,80}openEntry/);
+  assert.match(web, /graph:blank/);
+  assert.match(web, /Pick an endpoint to draw the map/);
+});
+
+test('Open in Browser is wired and the browser never gets token reveal', () => {
+  assert.match(readFileSync('package.json', 'utf8'), /"command": "flowlens\.openBrowser"/);
+  assert.match(readFileSync('src/extension.ts', 'utf8'), /registerCommand\('flowlens\.openBrowser'/);
+  assert.match(readFileSync('src/extension.ts', 'utf8'), /case 'view:browser'/);
+  assert.match(readFileSync('webview/main.tsx', 'utf8'), /view:browser/);
+  assert.match(readFileSync('src/browser.ts', 'utf8'), /listen\(0, '127\.0\.0\.1'/);
+  assert.match(readFileSync('src/browser.ts', 'utf8'), /token:reveal/);
+  assert.match(readFileSync('src/extension.ts', 'utf8'), /Copy link/);
+  assert.doesNotMatch(readFileSync('src/extension.ts', 'utf8'), /panel\.onDidDispose\([\s\S]*stopBrowser\(\)/);
+});
+
+test('method boxes have an Open button that jumps to the editor', () => {
+  const web = readFileSync('webview/main.tsx', 'utf8');
+  assert.match(web, /title="Open in editor"/);
+  assert.match(web, /!d\.spanOnly && \([\s\S]*node:open/);
+  assert.match(web, />\s*Open\s*</);
+  assert.match(readFileSync('src/extension.ts', 'utf8'), /case 'node:open'/);
+});

@@ -198,6 +198,8 @@ This document lists every security weakness found during the FlowLens audit (Cri
 - **Retention/wipe**: retention clamped in code; `forgetAll` also clears in-memory traces and the encryption key.
 - **Untrusted workspaces**: Claude setup, MCP config copy, Ask AI and token actions blocked; breakpoints limited to workspace files; corrupt `~/.claude.json` is never overwritten.
 - **Test runner**: 30 s timeout, 2 MB response cap, strict localhost URL parsing, escaped .NET snippet.
+- **Browser view**: diagram page binds `127.0.0.1` only, secret path, Host/Origin must be this computer, full token is never sent to the browser, `token:reveal` from the browser is ignored.
+- **Happy paths**: the FlowLens skill tests localhost only, never prints the token, and asks the user only when a value cannot be guessed. Clicking a step uses the same localhost Run path as ▶ Run.
 - **Peers**: `~/.flowlens/secret` format validated; peer span pulls capped and filtered to requested ids.
 - **.NET hook**: `http` only, no CR/LF in path, credentials stripped from `url.full`, bounded queues.
 - **Visual Studio / JetBrains**: WebView navigation and message origin locked, UNC/traversal paths refused.

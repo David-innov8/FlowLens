@@ -23,7 +23,7 @@ import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
 import { canOpenRequest, rankCall } from '../src/maps';
-import type { CallEdge, HistoryItem, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
+import type { CallEdge, HappyStep, HistoryItem, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(msg: ToExtension): void });
 const hostBridge = window as unknown as {
@@ -31,10 +31,19 @@ const hostBridge = window as unknown as {
   flowlensSend?: (m: string) => void;
 };
 if (hostBridge.chrome?.webview) hostBridge.chrome.webview.addEventListener('message', (e) => window.postMessage(e.data, '*'));
+const inBrowser = typeof acquireVsCodeApi !== 'function' && !hostBridge.chrome?.webview && !hostBridge.flowlensSend && /^https?:$/.test(location.protocol);
+if (inBrowser) new EventSource('events').onmessage = (e) => window.postMessage(JSON.parse(e.data), '*');
 const vscode =
   typeof acquireVsCodeApi === 'function'
     ? acquireVsCodeApi()
-    : { postMessage: (m: ToExtension) => (hostBridge.chrome?.webview ? hostBridge.chrome.webview.postMessage(m) : hostBridge.flowlensSend?.(JSON.stringify(m))) };
+    : {
+        postMessage: (m: ToExtension) =>
+          hostBridge.chrome?.webview
+            ? hostBridge.chrome.webview.postMessage(m)
+            : hostBridge.flowlensSend
+              ? hostBridge.flowlensSend(JSON.stringify(m))
+              : void fetch('msg', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(m) }),
+      };
 
 const WIDTH = 460;
 const LINE = 17;
@@ -137,6 +146,18 @@ function MethodBox({ data: d }: NodeProps<Box>) {
           </span>
         )}
         {d.timing && <span className="timing">{d.timing}</span>}
+        {!d.spanOnly && (
+          <button
+            className="code-btn"
+            title="Open in editor"
+            onClick={(e) => {
+              e.stopPropagation();
+              vscode.postMessage({ type: 'node:open', id: d.id });
+            }}
+          >
+            Open
+          </button>
+        )}
         {d.code && (
           <button className="code-btn" onClick={d.onCode} title={d.showCode ? 'Hide code' : 'Show code (Enter)'}>
             {'{}'}
@@ -281,6 +302,8 @@ function Flow() {
   const picks = pick === undefined ? [] : (endpointList ?? []).filter((e) => words.every((w) => `${e.label} ${e.description}`.toLowerCase().includes(w))).slice(0, 80);
   const [history, setHistory] = useState<HistoryItem[]>();
   const [showHistory, setShowHistory] = useState(false);
+  const [happy, setHappy] = useState<HappyStep[]>();
+  const [showPaths, setShowPaths] = useState(false);
   const [ticked, setTicked] = useState<string[]>([]); // two runs to compare
   const [note, setNote] = useState<string>(); // what the diagram shows, e.g. a before/after summary
   const choose = (label: string) => {
@@ -339,7 +362,20 @@ function Flow() {
       setT(0);
     };
     const onMessage = ({ data: m }: MessageEvent<ToWebview>) => {
-      if (m.type === 'graph:init') {
+      if (m.type === 'graph:blank') {
+        reset();
+        setNote(undefined);
+        setRoot('');
+        setNodes({});
+        setEdges({});
+        setExpanded(new Set());
+        setPinned(new Set());
+        setTimeline([]);
+        setMapView('code');
+        setCanCode(true);
+        setCanRequest(false);
+        loaded.current = new Set();
+      } else if (m.type === 'graph:init') {
         reset(m.keepRun);
         setNote(undefined);
         setMapView('code');
@@ -395,6 +431,9 @@ function Flow() {
         setEndpointList(m.list);
       } else if (m.type === 'history') {
         setHistory(m.list);
+      } else if (m.type === 'paths') {
+        setHappy(m.steps);
+        setShowPaths(true);
       } else if (m.type === 'token:state') {
         setToken(m);
       } else if (m.type === 'run:result') {
@@ -818,6 +857,11 @@ function Flow() {
           }}
           onPaneClick={() => setFocus(undefined)}
         >
+          {!root && (
+            <Panel position="top-center" className="hint">
+              Pick an endpoint to draw the map.
+            </Panel>
+          )}
           <Panel position="top-left" className="toolbar main">
             <div className="row">
               <input
@@ -903,6 +947,7 @@ function Flow() {
                   onClick={() => {
                     if (!showHistory) vscode.postMessage({ type: 'history:list' });
                     setShowHistory(!showHistory);
+                    setShowPaths(false);
                     setTicked([]);
                   }}
                 >
@@ -954,6 +999,45 @@ function Flow() {
                   </div>
                 )}
               </div>
+              <div className="picker">
+                <button
+                  title="Happy paths: login first, then create, then read. Click a step to run it."
+                  onClick={() => {
+                    if (!showPaths) vscode.postMessage({ type: 'paths:scan' });
+                    setShowPaths(!showPaths);
+                    setShowHistory(false);
+                  }}
+                >
+                  Happy paths
+                </button>
+                {showPaths && (
+                  <div className="picker-list history nowheel">
+                    <div className="hint">
+                      <button className="primary" onClick={() => vscode.postMessage({ type: 'paths:scan' })}>
+                        Scan
+                      </button>{' '}
+                      <button onClick={() => vscode.postMessage({ type: 'paths:ask' })}>Ask agent</button>
+                      {' · '}Click a step to run it. FlowLens keeps the token.
+                    </div>
+                    {!happy && <div className="hint">Finding endpoints…</div>}
+                    {happy?.length === 0 && <div className="hint">No HTTP endpoints found.</div>}
+                    {happy?.map((s) => (
+                      <div
+                        key={s.label}
+                        title={s.needs ? `Needs ${s.needs} — click to open the Run bar` : 'Run this endpoint'}
+                        onClick={() => {
+                          awaiting.current = true;
+                          vscode.postMessage({ type: 'paths:run', label: s.label });
+                          setShowPaths(false);
+                        }}
+                      >
+                        <b>{s.label}</b>{' '}
+                        <span className="hint">{s.summary ?? (s.needs ? `needs ${s.needs}` : 'ready')}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               <label title="List of every call, as a tree">
                 <input type="checkbox" checked={showTree} onChange={(e) => setShowTree(e.target.checked)} /> Tree
               </label>
@@ -991,6 +1075,11 @@ function Flow() {
               <button title="Export as PNG image" onClick={exportPng}>
                 PNG
               </button>
+              {!inBrowser && (
+                <button title="Open this diagram in your web browser" onClick={() => vscode.postMessage({ type: 'view:browser' })}>
+                  Browser
+                </button>
+              )}
               {ai && (
                 <>
                   <button title="Ask AI to explain the flow on screen" onClick={() => vscode.postMessage({ type: 'flow:ai', mode: 'explain', flow: snapshot(true) })}>
@@ -1013,6 +1102,17 @@ function Flow() {
               </button>
             </div>
             {note && <div className="row hint">📊 {note}</div>}
+            {!target && (
+              <div className="row">
+                <button
+                  className={expired ? 'bad-btn' : undefined}
+                  title={`Token sent as "Authorization: Bearer …" (localhost only, kept in the editor's secret storage). Click to ${showToken ? 'close' : 'paste, show or clear it'}.`}
+                  onClick={() => setShowToken(!showToken)}
+                >
+                  🔑 {token.preview ? `${token.preview}${expiry}` : 'No token'}
+                </button>
+              </div>
+            )}
             {target && (
               <div className="row">
                 <select value={target.verb} onChange={(e) => setTarget({ ...target, verb: e.target.value })}>
@@ -1052,7 +1152,7 @@ function Flow() {
                 {result?.sent && <button onClick={() => setShowResponse(true)}>Response</button>}
               </div>
             )}
-            {target && showToken && (
+            {showToken && (
               <div className="row">
                 <input
                   className="url"

@@ -44,6 +44,7 @@ export type HistoryItem = {
   agent?: boolean;
 };
 export type TokenState = { preview?: string; exp?: number; full?: string }; // exp: ms since 1970; full only after "Show"
+export type HappyStep = { label: string; body: string; needs?: string; ok?: boolean; summary?: string };
 
 export type CallEdge = {
   from: string;
@@ -68,6 +69,7 @@ export type SavedFlow = {
 };
 
 export type ToWebview =
+  | { type: 'graph:blank' }
   | { type: 'graph:init'; node: MethodNode; canRequest?: boolean; keepRun?: boolean }
   | { type: 'graph:load'; flow: SavedFlow; note?: string; view?: 'code' | 'request'; canCode?: boolean; keepRun?: boolean } // note: e.g. before/after summary
   | { type: 'graph:add'; nodes: MethodNode[]; edges: CallEdge[] }
@@ -80,7 +82,8 @@ export type ToWebview =
   | ({ type: 'run:result' } & RunResult)
   | ({ type: 'token:state' } & TokenState)
   | { type: 'endpoints'; list: { label: string; description: string; recent: boolean }[] } // for the endpoint search box
-  | { type: 'history'; list: HistoryItem[] };
+  | { type: 'history'; list: HistoryItem[] }
+  | { type: 'paths'; steps: HappyStep[] };
 
 export type ToExtension =
   | { type: 'ready' }
@@ -93,12 +96,16 @@ export type ToExtension =
   | { type: 'flow:ai'; mode: 'explain' | 'ask'; flow: SavedFlow }
   | { type: 'request:run'; request: TestRequest }
   | { type: 'view:map'; view: 'code' | 'request' }
+  | { type: 'view:browser' }
   | { type: 'endpoints:list' }
   | { type: 'endpoint:open'; label: string } // picked in the search box: its flow + Run bar
   | { type: 'history:list' }
   | { type: 'history:open'; id: string }
   | { type: 'history:compare'; ids: [string, string] }
   | { type: 'token:set'; token: string } // "" = clear
+  | { type: 'paths:scan' }
+  | { type: 'paths:run'; label: string }
+  | { type: 'paths:ask' }
   | { type: 'token:reveal' }
   | { type: 'copy'; text: string }
   | { type: 'setup:copy' }
