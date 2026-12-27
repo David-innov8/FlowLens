@@ -22,7 +22,7 @@ import dagre from '@dagrejs/dagre';
 import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
-import { canOpenRequest } from '../src/maps';
+import { canOpenRequest, rankCall } from '../src/maps';
 import type { CallEdge, HistoryItem, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(msg: ToExtension): void });
@@ -484,7 +484,7 @@ function Flow() {
 
     // Diagram: at most LIMIT calls per box (slowest first when recorded, else in code order), the rest behind "+N more".
     const hot = mapView === 'request' && Object.values(nodes).some((n) => n.heat);
-    const rank = (e: CallEdge) => (hot ? -(nodes[e.to].heat ?? 0) : Math.min(Infinity, ...e.callSiteLines));
+    const rank = (e: CallEdge) => rankCall(mapView, nodes[e.to]?.heat, e.callSiteLines, hot);
     const parent: Record<string, string> = {};
     const visible = new Set(starts);
     let more: { id: string; parent: string; hidden: string[] }[] = [];

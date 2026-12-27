@@ -15,6 +15,10 @@ export const retryResolve = (kind: string) => kind !== 'inline';
 /** Request map is available after a recording, or while one is on screen. */
 export const canOpenRequest = (...ready: (boolean | undefined)[]) => ready.some(Boolean);
 
+/** Code map keeps calls in code order. Request map puts the slowest call first when timings exist. */
+export const rankCall = (view: MapView, heat: number | undefined, callSiteLines: number[], hot: boolean) =>
+  view === 'request' && hot ? -(heat ?? 0) : Math.min(Infinity, ...callSiteLines);
+
 /** Paint a recording onto the code tree: timings on matching methods, SQL/HTTP boxes on the methods that ran them. */
 export function paintRun(root: string, code: { nodes: MethodNode[]; edges: CallEdge[]; expanded: string[] }, request: SavedFlow): SavedFlow {
   const byId = new Map(code.nodes.map((n) => [n.id, { ...n }]));

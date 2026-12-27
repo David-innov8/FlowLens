@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { afterRun, canOpenRequest, codeMapOpen, paintRun, retryResolve } from '../src/maps';
+import { afterRun, canOpenRequest, codeMapOpen, paintRun, rankCall, retryResolve } from '../src/maps';
 import type { MethodNode, SavedFlow } from '../src/types';
 
 const box = (id: string, name: string, extra: Partial<MethodNode> = {}): MethodNode => ({
@@ -78,10 +78,32 @@ test('Code map keeps unused methods and paints timings plus SQL onto the methods
   assert.equal(painted.nodes.find((n) => n.id === 'handle')?.heat, 1);
   assert.equal(painted.nodes.find((n) => n.id === 'unused')?.timing, undefined);
   assert.equal(painted.nodes.find((n) => n.id === 'span:sql')?.spanOnly, true);
+  assert.equal(painted.nodes.find((n) => n.id === 'span:sql')?.timing, '4.0 ms');
   assert.ok(painted.edges.some((e) => e.from === 'login' && e.to === 'unused'));
+  assert.deepEqual(painted.edges.find((e) => e.from === 'login' && e.to === 'handle')?.callSiteLines, [8]);
   assert.ok(painted.edges.some((e) => e.from === 'handle' && e.to === 'span:sql'));
   assert.deepEqual(painted.expanded.sort(), ['handle', 'login']);
   assert.equal(painted.timeline?.[0].id, 'login');
+});
+
+test('Code map paint copies warnings and still adds a recorded method the code tree missed', () => {
+  const login = box('login', 'Login');
+  const repo = box('repo', 'FindUser', { timing: '3.0 ms', warnings: ['Ran 4× in one request'], error: 'timeout', stats: { calls: 1, avg: 3, min: 3, max: 3 } });
+  const painted = paintRun(
+    'login',
+    { nodes: [login], edges: [], expanded: ['login'] },
+    { root: 'login', nodes: [{ ...login, timing: '8.0 ms' }, repo], edges: [{ from: 'login', to: 'repo', callSiteLines: [] }], expanded: ['login'], pinned: [], timeline: [] },
+  );
+  assert.equal(painted.nodes.find((n) => n.id === 'repo')?.warnings?.[0], 'Ran 4× in one request');
+  assert.equal(painted.nodes.find((n) => n.id === 'repo')?.error, 'timeout');
+  assert.equal(painted.nodes.find((n) => n.id === 'repo')?.stats?.avg, 3);
+  assert.ok(painted.edges.some((e) => e.from === 'login' && e.to === 'repo'));
+});
+
+test('Code map sorts calls by code line; Request map sorts the slowest call first', () => {
+  assert.ok(rankCall('code', 1, [8], true) > rankCall('code', 0.1, [4], true));
+  assert.ok(rankCall('request', 1, [8], true) < rankCall('request', 0.1, [4], true));
+  assert.ok(rankCall('request', 1, [8], false) > rankCall('request', 0.1, [4], false));
 });
 
 test('diagram still expands the code map root and keeps the map switch wired', () => {
@@ -91,8 +113,13 @@ test('diagram still expands the code map root and keeps the map switch wired', (
   assert.match(web, /canOpenRequest\(!!m\.flow\.timeline/);
   assert.match(web, />\s*Code map\s*</);
   assert.match(web, />\s*Request map\s*</);
-  assert.match(web, /mapView === 'request' && Object\.values\(nodes\)\.some\(\(n\) => n\.heat\)/);
+  assert.match(web, /rankCall\(mapView/);
+  assert.match(web, /timing: n\.timing \?\? had\.timing/);
   assert.match(ext, /afterRun\(mapView/);
+  assert.match(ext, /if \(next === 'keep'\) return void paintCode/);
+  assert.match(ext, /open\(\{ type: 'graph:load', flow, view: 'request'/);
+  assert.match(ext, /flow: requestMap\.flow[\s\S]*view: 'request'/);
+  assert.match(ext, /requestMap \? paintCode\(\) : openRoot/);
   assert.match(ext, /codeWithRun\(/);
   assert.match(ext, /paintCode\(/);
   assert.match(ext, /codeMapOpen\(/);

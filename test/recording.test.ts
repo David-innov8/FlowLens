@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Span } from '../src/otlp';
-import { hookBlocker, timings, traceFlow } from '../src/recording';
-import { docs } from './vscode';
+import { known, rootAt } from '../src/graph';
+import { codeWithRun, hookBlocker, timings, traceFlow } from '../src/recording';
+import { docs, flags, Position, Uri } from './vscode';
 import { describeToken } from '../src/request';
 
 // One request: 2 HTTP calls one after another, then the same SQL 3× (N+1). Times in µs.
@@ -118,4 +119,63 @@ test('recorded runs: per-call stats, failures and the playback timeline of the t
   // Median run = the failing one (3 ms queries); times in ms from the start of the request.
   assert.deepEqual(flow.timeline!.find((s) => s.id === box('GET prices').id), { id: box('GET prices').id, start: 2.5, end: 3.5, error: true });
   assert.deepEqual(flow.timeline!.filter((s) => s.id === box('SELECT items').id).map((s) => [s.start, s.end]), [[4, 7], [9, 12], [14, 17]]);
+});
+
+test('Code map after a run keeps unused methods and hangs SQL on the method that ran', async () => {
+  docs.clear();
+  known.clear();
+  flags.callHierarchy = false;
+  docs.set('/app/AuthController.cs', {
+    text: 'Task Login() {\n  Handle();\n  Health();\n}\nTask Handle() {\n  Users();\n}\nTask Users() {\n}\nTask Health() {\n}',
+    methods: [
+      { name: 'Login', start: 0, end: 3 },
+      { name: 'Handle', start: 4, end: 6 },
+      { name: 'Users', start: 7, end: 8 },
+      { name: 'Health', start: 9, end: 10 },
+    ],
+  });
+  const root = await rootAt(Uri.file('/app/AuthController.cs') as never, new Position(0, 5) as never);
+  assert.equal(root?.name, 'Login');
+  const login = root!;
+  const handleId = 'file:///app/AuthController.cs#4';
+  const sql = {
+    id: 'span:sql',
+    name: 'SELECT Users',
+    detail: '',
+    uri: '',
+    range: { start: 0, end: 0 },
+    code: 'SELECT * FROM Users',
+    external: false,
+    isInterface: false,
+    spanOnly: true as const,
+    timing: '4.0 ms',
+    heat: 1,
+  };
+  const painted = await codeWithRun(login, {
+    root: login.id,
+    nodes: [
+      { ...login, timing: '12.0 ms', heat: 0.2 },
+      { id: handleId, name: 'Handle', detail: '', uri: login.uri, range: { start: 4, end: 6 }, code: '', external: false, isInterface: false, timing: '9.0 ms', heat: 0.8 },
+      sql,
+    ],
+    edges: [
+      { from: login.id, to: handleId, callSiteLines: [] },
+      { from: handleId, to: sql.id, callSiteLines: [] },
+    ],
+    expanded: [login.id, handleId],
+    pinned: [],
+    timeline: [{ id: login.id, start: 0, end: 12 }],
+  });
+  const names = painted.nodes.map((n) => n.name).sort();
+  assert.ok(names.includes('Health'));
+  assert.ok(names.includes('Users'));
+  assert.equal(painted.root, login.id);
+  assert.equal(painted.nodes.find((n) => n.id === login.id)?.timing, '12.0 ms');
+  assert.equal(painted.nodes.find((n) => n.id === handleId)?.timing, '9.0 ms');
+  assert.equal(painted.nodes.find((n) => n.name === 'Health')?.timing, undefined);
+  assert.equal(painted.nodes.find((n) => n.id === sql.id)?.spanOnly, true);
+  assert.ok(painted.edges.some((e) => e.from === login.id && painted.nodes.find((n) => n.id === e.to)?.name === 'Health'));
+  assert.ok(painted.edges.some((e) => e.from === handleId && e.to === sql.id));
+  assert.ok(painted.expanded.includes(login.id) && painted.expanded.includes(handleId));
+  flags.callHierarchy = true;
 });
