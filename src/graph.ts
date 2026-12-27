@@ -54,12 +54,32 @@ async function toNode(item: vscode.CallHierarchyItem): Promise<MethodNode> {
   return node;
 }
 
+/** Call hierarchy when the language server has it; otherwise a box from document symbols (Cursor's C# tools). */
+async function hierarchyItem(uri: vscode.Uri, pos: vscode.Position) {
+  let item: vscode.CallHierarchyItem | undefined;
+  try {
+    [item] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? [];
+  } catch {
+    item = undefined;
+  }
+  if (item) return item;
+  let best: vscode.DocumentSymbol | undefined;
+  const walk = (syms: vscode.DocumentSymbol[] = []) =>
+    syms.forEach((s) => {
+      if (s.range.start.line > pos.line || s.range.end.line < pos.line) return;
+      if (methodKinds.includes(s.kind)) best = s;
+      walk(s.children);
+    });
+  walk(await cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', uri));
+  return best && new vscode.CallHierarchyItem(best.kind, best.name, '', uri, best.range, best.selectionRange);
+}
+
 async function implementations(item: vscode.CallHierarchyItem) {
   const locations = (await cmd<(vscode.Location | vscode.LocationLink)[]>('vscode.executeImplementationProvider', item.uri, item.selectionRange.start)) ?? [];
   const impls: vscode.CallHierarchyItem[] = [];
   for (const loc of locations) {
     const { uri, pos } = unwrap(loc);
-    const [impl] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? [];
+    const impl = await hierarchyItem(uri, pos);
     if (impl) impls.push(impl);
   }
   return impls;
@@ -94,7 +114,7 @@ async function messageHandlers(uri: vscode.Uri, pos: vscode.Position, entries: E
       });
     walk(await cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', ref.uri));
     if (!handle) continue;
-    const [item] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', ref.uri, handle.selectionRange.start)) ?? [];
+    const item = await hierarchyItem(ref.uri, handle.selectionRange.start);
     if (item) handlers.push(await toNode(item));
   }
   // Cross-service fallback: separate solutions may each define their own message DTO with the same name.
@@ -125,12 +145,12 @@ export async function methodAt(uri: vscode.Uri, line: number): Promise<MethodNod
     });
   walk(await cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', uri));
   if (!best) return;
-  const [item] = (await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, best.selectionRange.start)) ?? [];
+  const item = await hierarchyItem(uri, best.selectionRange.start);
   return item && toNode(item);
 }
 
 export async function rootAt(uri: vscode.Uri, pos: vscode.Position, enclosing = false) {
-  const [item] = enclosing ? [] : ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', uri, pos)) ?? []);
+  const item = enclosing ? undefined : await hierarchyItem(uri, pos);
   return item ? toNode(item) : methodAt(uri, pos.line);
 }
 
@@ -154,7 +174,7 @@ export async function relocate(nodes: MethodNode[]) {
     for (const n of nodes.filter((x) => x.uri === uri)) {
       const dist = (s: vscode.DocumentSymbol) => Math.abs(s.range.start.line - n.range.start);
       const best = methods.filter((s) => baseName(s.name) === baseName(n.name)).sort((a, b) => dist(a) - dist(b))[0];
-      const [item] = best ? ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', u, best.selectionRange.start)) ?? []) : [];
+      const item = best && (await hierarchyItem(u, best.selectionRange.start));
       if (item) moved.push({ from: n.id, node: { ...(await toNode(item)), pipeline: n.pipeline, timing: n.timing } });
     }
   }
@@ -233,7 +253,7 @@ async function workspaceMeta(): Promise<Meta> {
         walk(s.children);
       });
     walk(await cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', u));
-    const [item] = found ? ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', u, found.selectionRange.start)) ?? []) : [];
+    const item = found && (await hierarchyItem(u, found.selectionRange.start));
     return item && ({ ...(await toNode(item)), pipeline: true } as MethodNode);
   };
 
@@ -266,6 +286,30 @@ async function workspaceMeta(): Promise<Meta> {
     if (list.length) middleware.set(folder, list);
   }
   return (metaCache = { at: Date.now(), entries, di, classes, behaviors, middleware });
+}
+
+const skipCall = /^(if|for|foreach|while|switch|catch|lock|using|nameof|typeof|sizeof|default|return|await|new)$/;
+
+/** When the language server has no outgoing calls, follow `Name(` through Go to Definition. */
+async function callsFromCode(item: vscode.CallHierarchyItem, node: MethodNode) {
+  const calls: vscode.CallHierarchyOutgoingCall[] = [];
+  for (const m of node.code.matchAll(/\b([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(/g)) {
+    if (skipCall.test(m[1])) continue;
+    const before = node.code.slice(0, m.index! + m[1].length).split('\n');
+    const pos = new vscode.Position(node.range.start + before.length - 1, Math.max(0, before.at(-1)!.length - 1));
+    let def: vscode.Location | vscode.LocationLink | undefined;
+    try {
+      [def] = (await cmd<(vscode.Location | vscode.LocationLink)[]>('vscode.executeDefinitionProvider', item.uri, pos)) ?? [];
+    } catch {
+      continue;
+    }
+    if (!def) continue;
+    const at = unwrap(def);
+    const target = await methodAt(at.uri, at.pos.line);
+    const to = target && known.get(target.id)?.item;
+    if (to && target.id !== node.id) calls.push({ to, fromRanges: [new vscode.Range(pos, pos)] });
+  }
+  return calls;
 }
 
 export async function expand(id: string) {
@@ -317,7 +361,7 @@ export async function expand(id: string) {
       if (filterUri) {
         const syms = (await cmd<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', filterUri)) ?? [];
         const fn = syms.flatMap((s) => [s, ...s.children]).find((s) => methodKinds.includes(s.kind) && /^(On\w+|Invoke)/.test(s.name));
-        const [hi] = fn ? ((await cmd<vscode.CallHierarchyItem[]>('vscode.prepareCallHierarchy', filterUri, fn.selectionRange.start)) ?? []) : [];
+        const hi = fn && (await hierarchyItem(filterUri, fn.selectionRange.start));
         if (hi) resolved = { ...(await toNode(hi)), pipeline: true };
       }
       attrs.push(
@@ -341,7 +385,13 @@ export async function expand(id: string) {
     );
   }
 
-  const calls = (await cmd<vscode.CallHierarchyOutgoingCall[]>('vscode.provideOutgoingCalls', item)) ?? [];
+  let calls: vscode.CallHierarchyOutgoingCall[] = [];
+  try {
+    calls = (await cmd<vscode.CallHierarchyOutgoingCall[]>('vscode.provideOutgoingCalls', item)) ?? [];
+  } catch {
+    calls = []; // Cursor's C# tools reject a box that did not come from call hierarchy
+  }
+  if (!calls.length) calls = await callsFromCode(item, node);
   for (const call of calls) {
     if (dataKinds.includes(call.to.kind)) continue;
     let target = await toNode(call.to);

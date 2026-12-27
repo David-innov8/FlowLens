@@ -22,6 +22,7 @@ import dagre from '@dagrejs/dagre';
 import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
+import { canOpenRequest } from '../src/maps';
 import type { CallEdge, HistoryItem, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(msg: ToExtension): void });
@@ -253,6 +254,9 @@ function Flow() {
   const [showAll, setShowAll] = useState(new Set<string>()); // boxes whose "+N more" was clicked
   const [focusMode, setFocusMode] = useState(false);
   const [showTree, setShowTree] = useState(false);
+  const [mapView, setMapView] = useState<'code' | 'request'>('code');
+  const [canCode, setCanCode] = useState(false);
+  const [canRequest, setCanRequest] = useState(false);
   const [dir, setDir] = useState<Dir>(() => (localStorage.getItem('flowlens.dir') as Dir) || 'TB');
   const [exporting, setExporting] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('flowlens.theme') as Theme) || 'auto');
@@ -323,19 +327,24 @@ function Flow() {
   const themeClass = editorColors && scheme === editorScheme ? 'flowlens' : `flowlens fl-${scheme}`;
 
   useEffect(() => {
-    const reset = () => {
+    const reset = (keepRun = false) => {
       setOpened(new Set());
       setShowAll(new Set());
       setFocus(undefined);
-      setTarget(undefined);
-      setResult(undefined);
+      if (!keepRun) {
+        setTarget(undefined);
+        setResult(undefined);
+      }
       setPlaying(false);
       setT(0);
     };
     const onMessage = ({ data: m }: MessageEvent<ToWebview>) => {
       if (m.type === 'graph:init') {
-        reset();
+        reset(m.keepRun);
         setNote(undefined);
+        setMapView('code');
+        setCanCode(true);
+        setCanRequest(!!m.canRequest);
         setRoot(m.node.id);
         setNodes({ [m.node.id]: m.node });
         setEdges({});
@@ -345,8 +354,11 @@ function Flow() {
         loaded.current = new Set([m.node.id]);
         vscode.postMessage({ type: 'node:expand', id: m.node.id });
       } else if (m.type === 'graph:load') {
-        reset();
+        reset(m.keepRun);
         setNote(m.note);
+        setMapView(m.view ?? (m.flow.timeline ? 'request' : 'code'));
+        setCanCode(m.canCode ?? true);
+        setCanRequest(canOpenRequest(!!m.flow.timeline, m.view === 'request'));
         setRoot(m.flow.root);
         setNodes(Object.fromEntries(m.flow.nodes.map((n) => [n.id, n])));
         setEdges(Object.fromEntries(m.flow.edges.map((e) => [`${e.from}->${e.to}`, e])));
@@ -355,7 +367,15 @@ function Flow() {
         setTimeline(m.flow.timeline ?? []);
         loaded.current = new Set(m.flow.expanded);
       } else if (m.type === 'graph:add') {
-        setNodes((ns) => ({ ...ns, ...Object.fromEntries(m.nodes.map((n) => [n.id, n])) }));
+        setNodes((ns) => ({
+          ...ns,
+          ...Object.fromEntries(
+            m.nodes.map((n) => {
+              const had = ns[n.id];
+              return [n.id, had ? { ...n, timing: n.timing ?? had.timing, heat: n.heat ?? had.heat, warnings: n.warnings ?? had.warnings, error: n.error ?? had.error, stats: n.stats ?? had.stats } : n];
+            }),
+          ),
+        }));
         setEdges((es) => ({ ...Object.fromEntries(m.edges.map((e) => [`${e.from}->${e.to}`, e])), ...es }));
       } else if (m.type === 'breakpoints:update') {
         setBps(new Set(m.breakpoints.map((b) => `${b.uri}#${b.line}`)));
@@ -380,6 +400,7 @@ function Flow() {
       } else if (m.type === 'run:result') {
         setResult(m);
         setRunning(false);
+        if (canOpenRequest(m.recorded)) setCanRequest(true);
         if (m.needsToken) setShowToken(true);
         if (awaiting.current) {
           awaiting.current = false;
@@ -462,7 +483,7 @@ function Flow() {
     starts.forEach((id) => walk(id, 0));
 
     // Diagram: at most LIMIT calls per box (slowest first when recorded, else in code order), the rest behind "+N more".
-    const hot = Object.values(nodes).some((n) => n.heat);
+    const hot = mapView === 'request' && Object.values(nodes).some((n) => n.heat);
     const rank = (e: CallEdge) => (hot ? -(nodes[e.to].heat ?? 0) : Math.min(Infinity, ...e.callSiteLines));
     const parent: Record<string, string> = {};
     const visible = new Set(starts);
@@ -814,6 +835,21 @@ function Flow() {
                 }}
               />
               {q && <span>{matches.length}</span>}
+              <button
+                className={mapView === 'code' ? 'primary' : undefined}
+                title="Code map: this request on your code — methods in code order, with timings and SQL"
+                onClick={() => mapView !== 'code' && vscode.postMessage({ type: 'view:map', view: 'code' })}
+              >
+                Code map
+              </button>
+              <button
+                className={mapView === 'request' ? 'primary' : undefined}
+                disabled={!canRequest}
+                title={canRequest ? 'Request map: only the path this request took, slowest calls first, with database queries and times' : 'Run the endpoint first to get a request map'}
+                onClick={() => mapView !== 'request' && vscode.postMessage({ type: 'view:map', view: 'request' })}
+              >
+                Request map
+              </button>
               <div className="picker">
                 <input
                   ref={pickInput}

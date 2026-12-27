@@ -68,8 +68,8 @@ export type SavedFlow = {
 };
 
 export type ToWebview =
-  | { type: 'graph:init'; node: MethodNode }
-  | { type: 'graph:load'; flow: SavedFlow; note?: string } // note: e.g. before/after summary
+  | { type: 'graph:init'; node: MethodNode; canRequest?: boolean; keepRun?: boolean }
+  | { type: 'graph:load'; flow: SavedFlow; note?: string; view?: 'code' | 'request'; canCode?: boolean; keepRun?: boolean } // note: e.g. before/after summary
   | { type: 'graph:add'; nodes: MethodNode[]; edges: CallEdge[] }
   | { type: 'breakpoints:update'; breakpoints: { uri: string; line: number }[] }
   | { type: 'debug:stack'; threads: ThreadStack[] } // first = focused thread
@@ -92,6 +92,7 @@ export type ToExtension =
   | { type: 'flow:png'; dataUrl: string }
   | { type: 'flow:ai'; mode: 'explain' | 'ask'; flow: SavedFlow }
   | { type: 'request:run'; request: TestRequest }
+  | { type: 'view:map'; view: 'code' | 'request' }
   | { type: 'endpoints:list' }
   | { type: 'endpoint:open'; label: string } // picked in the search box: its flow + Run bar
   | { type: 'history:list' }

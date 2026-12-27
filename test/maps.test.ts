@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { afterRun, canOpenRequest, codeMapOpen, paintRun, retryResolve } from '../src/maps';
+import type { MethodNode, SavedFlow } from '../src/types';
+
+const box = (id: string, name: string, extra: Partial<MethodNode> = {}): MethodNode => ({
+  id,
+  name,
+  detail: '',
+  uri: id,
+  range: { start: 0, end: 1 },
+  code: '',
+  external: false,
+  isInterface: false,
+  ...extra,
+});
+
+test('run keeps Code map, retries a failed draw, and opens Request map only when that map is selected', () => {
+  assert.equal(afterRun('code', true, true, true), 'keep');
+  assert.equal(afterRun('code', true, false, true), 'retry');
+  assert.equal(afterRun('request', true, true, true), 'request');
+  assert.equal(afterRun('code', false, true, true), 'request');
+  assert.equal(afterRun('code', true, false, false), 'request');
+});
+
+test('Code map re-opens the entry before a stale root', () => {
+  assert.equal(codeMapOpen(true, true), 'entry');
+  assert.equal(codeMapOpen(true, false), 'entry');
+  assert.equal(codeMapOpen(false, true), 'root');
+  assert.equal(codeMapOpen(false, false), 'none');
+});
+
+test('method endpoints retry resolve; inline lambdas do not', () => {
+  assert.equal(retryResolve('method'), true);
+  assert.equal(retryResolve('handlerRef'), true);
+  assert.equal(retryResolve('inline'), false);
+});
+
+test('Request map turns on after a recorded run or when a request map is shown', () => {
+  assert.equal(canOpenRequest(true), true);
+  assert.equal(canOpenRequest(false), false);
+  assert.equal(canOpenRequest(false, true), true);
+  assert.equal(canOpenRequest(undefined, false, true), true);
+  assert.equal(canOpenRequest(), false);
+});
+
+test('Code map keeps unused methods and paints timings plus SQL onto the methods that ran', () => {
+  const login = box('login', 'Login');
+  const unused = box('unused', 'Health');
+  const handle = box('handle', 'Handle');
+  const sql = box('span:sql', 'SELECT Users', { spanOnly: true, timing: '4.0 ms', heat: 0.8 });
+  const request: SavedFlow = {
+    root: 'login',
+    nodes: [
+      { ...login, timing: '12.0 ms', heat: 0.2 },
+      { ...handle, timing: '9.0 ms', heat: 1 },
+      sql,
+    ],
+    edges: [
+      { from: 'login', to: 'handle', callSiteLines: [] },
+      { from: 'handle', to: 'span:sql', callSiteLines: [] },
+    ],
+    expanded: ['login', 'handle'],
+    pinned: [],
+    timeline: [{ id: 'login', start: 0, end: 12 }],
+  };
+  const painted = paintRun('login', {
+    nodes: [login, unused, handle],
+    edges: [
+      { from: 'login', to: 'unused', callSiteLines: [4] },
+      { from: 'login', to: 'handle', callSiteLines: [8] },
+    ],
+    expanded: ['login'],
+  }, request);
+  assert.equal(painted.root, 'login');
+  assert.equal(painted.nodes.find((n) => n.id === 'login')?.timing, '12.0 ms');
+  assert.equal(painted.nodes.find((n) => n.id === 'handle')?.heat, 1);
+  assert.equal(painted.nodes.find((n) => n.id === 'unused')?.timing, undefined);
+  assert.equal(painted.nodes.find((n) => n.id === 'span:sql')?.spanOnly, true);
+  assert.ok(painted.edges.some((e) => e.from === 'login' && e.to === 'unused'));
+  assert.ok(painted.edges.some((e) => e.from === 'handle' && e.to === 'span:sql'));
+  assert.deepEqual(painted.expanded.sort(), ['handle', 'login']);
+  assert.equal(painted.timeline?.[0].id, 'login');
+});
+
+test('diagram still expands the code map root and keeps the map switch wired', () => {
+  const web = readFileSync('webview/main.tsx', 'utf8');
+  const ext = readFileSync('src/extension.ts', 'utf8');
+  assert.match(web, /graph:init[\s\S]*node:expand/);
+  assert.match(web, /canOpenRequest\(!!m\.flow\.timeline/);
+  assert.match(web, />\s*Code map\s*</);
+  assert.match(web, />\s*Request map\s*</);
+  assert.match(web, /mapView === 'request' && Object\.values\(nodes\)\.some\(\(n\) => n\.heat\)/);
+  assert.match(ext, /afterRun\(mapView/);
+  assert.match(ext, /codeWithRun\(/);
+  assert.match(ext, /paintCode\(/);
+  assert.match(ext, /codeMapOpen\(/);
+  assert.match(ext, /retryResolve\(e\.kind\)/);
+  assert.match(readFileSync('src/graph.ts', 'utf8'), /provideOutgoingCalls[\s\S]*callsFromCode/);
+  assert.match(readFileSync('src/recording.ts', 'utf8'), /export async function codeWithRun/);
+});

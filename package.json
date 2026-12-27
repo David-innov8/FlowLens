@@ -2,7 +2,7 @@
   "name": "flowlens",
   "displayName": "FlowLens",
   "description": "See your app as a clickable flow of methods, set breakpoints from it, and watch the call path light up while debugging.",
-  "version": "0.3.9",
+  "version": "0.3.14",
   "publisher": "frenzy",
   "license": "MIT",
   "repository": {
@@ -163,7 +163,7 @@
           {
             "id": "record",
             "title": "Record a real request",
-            "description": ".NET 8+: if C# tools are missing, FlowLens offers to download them. Then open a **new** terminal, start the API (`dotnet run` or F5), and Send Test Request. FlowLens records it with no Program.cs edits. Old terminals must be restarted. Docker: Copy Setup → .NET in Docker.\n[Copy Setup](command:flowlens.copySetup)\n[Send Test Request](command:flowlens.sendRequest)\n[Start Recording](command:flowlens.startRecording)",
+            "description": ".NET 8+: if C# tools are missing, FlowLens offers to download them so you can see the full code map. Then open a **new** terminal, start the API (`dotnet run` or F5), and Send Test Request. Before ▶ Run it asks again if the tools are still missing. FlowLens records with no Program.cs edits. Old terminals must be restarted. Docker: Copy Setup → .NET in Docker.\n[Copy Setup](command:flowlens.copySetup)\n[Send Test Request](command:flowlens.sendRequest)\n[Start Recording](command:flowlens.startRecording)",
             "media": {
               "markdown": "README.md"
             },

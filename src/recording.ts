@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
-import { known, localFile, methodAt, methodKinds } from './graph';
+import { expand, known, localFile, methodAt, methodKinds } from './graph';
+import { paintRun } from './maps';
 import type { Span } from './otlp';
 import type { CallEdge, MethodNode, SavedFlow, Step } from './types';
 
@@ -220,6 +221,32 @@ export function hookBlocker(csprojs: string[], globalJson = '') {
 
 /** Average ms per box name, for comparing the next run against this one. */
 export const timings = (flow: SavedFlow) => new Map(flow.nodes.map((n) => [n.name, Number(n.timing?.match(/([\d.]+) ms/)?.[1] ?? 0)]));
+
+/** Code map after a run: the method tree, with this request's timings and SQL on the methods that ran. */
+export async function codeWithRun(root: MethodNode, request: SavedFlow): Promise<SavedFlow> {
+  const want = new Set([root.id, ...request.nodes.filter((n) => !n.spanOnly).map((n) => n.id)]);
+  const nodes = new Map<string, MethodNode>([[root.id, root]]);
+  const edges = new Map<string, CallEdge>();
+  const expanded: string[] = [];
+  const queue = [root.id];
+  const take = async (id: string) => {
+    if (expanded.includes(id) || nodes.get(id)?.spanOnly || nodes.get(id)?.isInterface) return;
+    const added = await expand(id);
+    expanded.push(id);
+    for (const n of added.nodes) nodes.set(n.id, n);
+    for (const e of added.edges) edges.set(`${e.from}->${e.to}`, e);
+    for (const n of added.nodes) if (want.has(n.id)) queue.push(n.id);
+  };
+  while (queue.length) await take(queue.shift()!);
+  for (const id of want) if (!expanded.includes(id)) {
+    if (!nodes.has(id)) {
+      const n = request.nodes.find((x) => x.id === id);
+      if (n) nodes.set(id, n);
+    }
+    await take(id);
+  }
+  return paintRun(root.id, { nodes: [...nodes.values()], edges: [...edges.values()], expanded }, request);
+}
 
 export const dotnetSetup = `// FlowLens recording setup for ASP.NET Core (Development only).
 // dotnet add package OpenTelemetry.Extensions.Hosting

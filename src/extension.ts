@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
@@ -9,11 +10,12 @@ import { log } from './log';
 import { aiAllowed, claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from './mcp';
 import { closePort, isRecording, isRequest, redact, startRecording, stopRecording, traces } from './otlp';
 import { announce, ask, peers, signReply, verifyPeer } from './windows';
-import { attachState, dockerDotnetSetup, dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
+import { attachState, codeWithRun, dockerDotnetSetup, dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
 import { forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
-import { missingTools, tools, type Tool } from './tools';
-import type { CallEdge, Frame, MethodNode, ThreadStack, ToExtension, ToWebview } from './types';
+import { afterRun, codeMapOpen, retryResolve, type MapView } from './maps';
+import { csharpVsixUrl, missingTools, tools, type Tool } from './tools';
+import type { CallEdge, Frame, MethodNode, SavedFlow, ThreadStack, ToExtension, ToWebview } from './types';
 
 declare const __HOOK_SHA256__: string | undefined;
 const MAX_THREADS = 50;
@@ -36,7 +38,13 @@ const config = () => vscode.workspace.getConfiguration('flowlens');
 const hidden = () => (trusted() ? config().get<string[]>('hideCalls', []) : []);
 let hookEnv: Record<string, string> | undefined; // set while .NET apps started in the editor are recorded
 let endpoints: Promise<EntryPoint[]> | undefined; // HTTP endpoints for the search box; rebuilt after a file is saved
-let openEndpoint: (e: EntryPoint) => Promise<void>;
+let openEndpoint: (e: EntryPoint, keepRun?: boolean) => Promise<void>;
+let beforeRun = async () => true; // set in activate: ask to install language tools so the full code map can be drawn
+let showMap = async (_view: 'code' | 'request') => {};
+let codeRoot: MethodNode | undefined;
+let codeEntry: EntryPoint | undefined;
+let requestMap: { flow: SavedFlow; note?: string } | undefined;
+let mapView: MapView = 'code';
 let ownPort: number | undefined; // this window's recording port
 let outside = false; // this window also has the shared port for apps outside the editor
 const sendConfig = () => post({ type: 'config', ai: trusted() && aiAllowed(), hide: hidden(), attach: !!hookEnv });
@@ -51,7 +59,7 @@ const sendBreakpoints = () =>
   });
 
 export function activate(ctx: vscode.ExtensionContext) {
-  const open = (msg: ToWebview | undefined) => {
+  const open = (msg: ToWebview | undefined, keepRun = false) => {
     if (!msg) {
       const lang = vscode.window.activeTextEditor?.document.languageId ?? '';
       const name = { csharp: 'C#', go: 'Go', python: 'Python', java: 'Java', kotlin: 'Kotlin', rust: 'Rust' }[lang] ?? lang;
@@ -63,11 +71,12 @@ export function activate(ctx: vscode.ExtensionContext) {
         .then((choice) => choice && vscode.commands.executeCommand('workbench.extensions.search', name));
       return;
     }
-    initial = msg;
-    bar.clear();
+    initial = keepRun && (msg.type === 'graph:init' || msg.type === 'graph:load') ? { ...msg, keepRun: true } : msg;
+    if (!keepRun) bar.clear();
     if (panel) {
       panel.reveal();
-      post(msg);
+      post(initial);
+      if (keepRun) bar.forEach(post);
       return;
     }
     panel = vscode.window.createWebviewPanel('flowlens', 'FlowLens', vscode.ViewColumn.Beside, {
@@ -79,7 +88,18 @@ export function activate(ctx: vscode.ExtensionContext) {
     panel.onDidDispose(() => (panel = undefined));
     panel.webview.onDidReceiveMessage(handle);
   };
-  const openRoot = (root: MethodNode | undefined) => open(root && { type: 'graph:init', node: root });
+  const paintCode = async (keepRun = true) => {
+    if (!codeRoot || !requestMap) return openRoot(codeRoot, keepRun);
+    mapView = 'code';
+    const flow = await codeWithRun(codeRoot, requestMap.flow);
+    open({ type: 'graph:load', flow, note: requestMap.note, view: 'code', canCode: true }, keepRun);
+  };
+  const openRoot = (root: MethodNode | undefined, keepRun = false) => {
+    if (root) codeRoot = root;
+    mapView = 'code';
+    if (root && keepRun && requestMap) return void paintCode(keepRun).catch((e) => log.warn(`code map: ${e}`));
+    open(root && { type: 'graph:init', node: root, canRequest: !!requestMap }, keepRun);
+  };
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
   status.command = 'flowlens.showRecording';
@@ -192,6 +212,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   };
   // .NET loads FlowLens's startup hook (dist/agent) into every app started from the editor's terminals and debugger: no app setup.
   const hookDll = vscode.Uri.joinPath(ctx.extensionUri, 'dist', 'agent', 'FlowLens.StartupHook.dll').fsPath;
+  const hookSep = process.platform === 'win32' ? ';' : ':'; // .NET splits DOTNET_STARTUP_HOOKS with ; on Windows and : on Mac/Linux
   const autoAttach = async () => {
     const env = ctx.environmentVariableCollection;
     env.clear();
@@ -223,7 +244,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       return sendConfig();
     }
     hookEnv = { DOTNET_STARTUP_HOOKS: hookDll, FLOWLENS_ENDPOINT: `http://127.0.0.1:${ownPort}/${hookToken}` };
-    env.prepend('DOTNET_STARTUP_HOOKS', `${hookDll};`);
+    env.prepend('DOTNET_STARTUP_HOOKS', `${hookDll}${hookSep}`);
     env.replace('FLOWLENS_ENDPOINT', hookEnv.FLOWLENS_ENDPOINT);
     env.description = 'FlowLens records .NET apps started in this window';
     attachState.on = true;
@@ -234,36 +255,71 @@ export function activate(ctx: vscode.ExtensionContext) {
         .then((c) => c && vscode.commands.executeCommand('workbench.action.terminal.new'));
     sendConfig();
   };
-  const ensureTools = async (only?: string[]) => {
+  const missingNow = async (only?: string[]) => {
     const cursor = vscode.env.appName.toLowerCase().includes('cursor');
     const catalog = tools(cursor).filter((t) => !only || only.includes(t.lang));
     const present = (
       await Promise.all(catalog.map(async (t) => ((await vscode.workspace.findFiles(t.glob, '**/{bin,obj,node_modules,.venv,venv,target}/**', 1)).length ? t.lang : '')))
     ).filter(Boolean);
-    const missing = missingTools(catalog, only ?? present, (id) => !!vscode.extensions.getExtension(id));
-    if (!missing.length) return;
+    return missingTools(catalog, only ?? present, (id) => !!vscode.extensions.getExtension(id));
+  };
+  const installTools = async (missing: Tool[]) => {
     const names = missing.map((t) => t.name).join(' and ');
-    const choice = await vscode.window.showInformationMessage(`FlowLens needs ${names} tools to draw flows. Download them now?`, 'Download', 'Not now');
-    if (choice !== 'Download') return;
     const failed: Tool[] = [];
-    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `FlowLens is downloading ${names} tools…` }, async (progress) => {
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `FlowLens is downloading ${names}…` }, async (progress) => {
       for (const tool of missing) {
         progress.report({ message: tool.name });
         try {
           await vscode.commands.executeCommand('workbench.extensions.installExtension', tool.install);
+          if (tool.install === 'ms-dotnettools.csharp' && !vscode.extensions.getExtension(tool.install)) throw new Error('not in this store');
         } catch (e) {
-          log.warn(`install ${tool.install} failed: ${e}`);
-          failed.push(tool);
+          if (tool.install !== 'ms-dotnettools.csharp') {
+            log.warn(`install ${tool.install} failed: ${e}`);
+            failed.push(tool);
+            continue;
+          }
+          try {
+            const res = await fetch(csharpVsixUrl(process.platform, process.arch));
+            if (!res.ok) throw new Error(`download ${res.status}`);
+            const file = join(tmpdir(), 'flowlens-ms-csharp.vsix');
+            writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+            await vscode.commands.executeCommand('workbench.extensions.installExtension', vscode.Uri.file(file));
+          } catch (err) {
+            log.warn(`install ${tool.install} failed: ${e}; vsix: ${err}`);
+            failed.push(tool);
+          }
         }
       }
     });
     if (failed.length) {
-      const again = await vscode.window.showErrorMessage(`FlowLens could not download ${failed.map((t) => t.name).join(' and ')} tools.`, 'Find in Extensions');
+      const again = await vscode.window.showErrorMessage(`FlowLens could not download ${failed.map((t) => t.name).join(' and ')}.`, 'Find in Extensions');
       if (again) vscode.commands.executeCommand('workbench.extensions.search', failed[0].install);
       return;
     }
-    const reload = await vscode.window.showInformationMessage(`${names} tools are installed. Reload the window so FlowLens can use them.`, 'Reload');
+    const reload = await vscode.window.showInformationMessage(`${names} ${missing.length === 1 ? 'is' : 'are'} installed. Reload the window so FlowLens can draw the full code map.`, 'Reload');
     if (reload) vscode.commands.executeCommand('workbench.action.reloadWindow');
+  };
+  const ensureTools = async (only?: string[]) => {
+    const missing = await missingNow(only);
+    if (!missing.length) return;
+    const names = missing.map((t) => t.name).join(' and ');
+    const choice = await vscode.window.showInformationMessage(`FlowLens needs ${names} to draw the full code map. Download now?`, 'Download', 'Not now');
+    if (choice === 'Download') await installTools(missing);
+  };
+  beforeRun = async () => {
+    const missing = await missingNow();
+    if (!missing.length) return true;
+    const names = missing.map((t) => t.name).join(' and ');
+    const choice = await vscode.window.showWarningMessage(
+      `See the full code map? That needs ${names}, which ${missing.length === 1 ? 'is' : 'are'} not installed. Install now?`,
+      'Install',
+      'Run without the code map',
+    );
+    if (choice === 'Install') {
+      await installTools(missing);
+      return false;
+    }
+    return choice === 'Run without the code map';
   };
   const firstRun = async () => {
     await ensureTools();
@@ -283,8 +339,13 @@ export function activate(ctx: vscode.ExtensionContext) {
   ui = {
     record,
     show: (flow, request) => {
-      open({ type: 'graph:load', flow });
+      requestMap = { flow };
       toBar({ type: 'run:target', request });
+      const next = afterRun(mapView, !!panel, !!codeRoot, !!codeEntry);
+      if (next === 'keep') return void paintCode().catch((e) => log.warn(`code map: ${e}`));
+      if (next === 'retry') return void openEndpoint(codeEntry!, true);
+      mapView = 'request';
+      open({ type: 'graph:load', flow, view: 'request', canCode: true }, true);
     },
     result: (result) => toBar({ type: 'run:result', ...result }),
     token: async () => post({ type: 'token:state', ...(await tokenState(ctx)) }),
@@ -298,15 +359,31 @@ export function activate(ctx: vscode.ExtensionContext) {
     toBar({ type: 'run:target', request: target.request });
     if (target.result) toBar({ type: 'run:result', ...target.result });
   };
-  const openEntry = async (e: EntryPoint) => {
+  const openEntry = async (e: EntryPoint, keepRun = false) => {
     known.clear();
-    const root = await resolveEntry(e);
-    if (root) openRoot(root);
+    codeEntry = e;
+    codeRoot = undefined;
+    let root = await resolveEntry(e);
+    if (!root && retryResolve(e.kind)) {
+      await new Promise((r) => setTimeout(r, 800)); // C# tools may still be starting
+      root = await resolveEntry(e);
+    }
+    if (root) {
+      if (keepRun && requestMap) {
+        codeRoot = root;
+        await paintCode(true);
+      } else openRoot(root, keepRun);
+    }
     else if (isHttp(e)) {
-      // Inline lambda (e.g. minimal API in Program.cs): no method box, but it can still be run.
+      // No method box yet: still let them run. Method endpoints get a warning so Code map can be retried.
+      if (e.kind !== 'inline') {
+        log.warn(`could not draw the code map for ${e.label}`);
+        vscode.window.showWarningMessage(`FlowLens could not draw the code map for ${e.label}. Wait until C# tools finish loading, then click Code map again.`);
+      }
       const line = e.pos.line;
       const node: MethodNode = { id: `${e.uri}#${line}`, name: e.label, detail: e.description, uri: e.uri.toString(), range: { start: line, end: line }, code: '', external: false, isInterface: false, spanOnly: true };
-      open({ type: 'graph:load', flow: { root: node.id, nodes: [node], edges: [], expanded: [], pinned: [] } });
+      mapView = 'code';
+      open({ type: 'graph:load', flow: { root: node.id, nodes: [node], edges: [], expanded: [], pinned: [] }, view: 'code', canCode: true }, keepRun);
       return offerRun(node, e);
     } else {
       vscode.window.showTextDocument(e.uri, { selection: new vscode.Range(e.pos, e.pos) });
@@ -316,6 +393,28 @@ export function activate(ctx: vscode.ExtensionContext) {
     await offerRun(root, e);
   };
   openEndpoint = openEntry;
+  showMap = async (view) => {
+    if (view === 'request') {
+      mapView = 'request';
+      if (requestMap) open({ type: 'graph:load', flow: requestMap.flow, note: requestMap.note, view: 'request', canCode: true }, true);
+      return;
+    }
+    mapView = 'code';
+    const lang = codeRoot?.uri.endsWith('.cs') || codeEntry ? 'csharp' : vscode.window.activeTextEditor?.document.languageId;
+    const tool = tools(vscode.env.appName.toLowerCase().includes('cursor')).find((t) => t.lang === lang);
+    if (tool && !tool.ready.some((id) => vscode.extensions.getExtension(id))) {
+      await ensureTools([tool.lang]);
+      return;
+    }
+    const which = codeMapOpen(!!codeEntry, !!codeRoot);
+    if (which === 'entry') {
+      await openEntry(codeEntry!, true);
+      if (requestMap && codeRoot) return paintCode();
+      return;
+    }
+    if (which === 'root') return requestMap ? paintCode() : openRoot(codeRoot, true);
+    vscode.window.showInformationMessage('FlowLens: open ▶ Flow on a method first to see the full code map.');
+  };
 
   if (config().get('checkForUpdates', false)) checkForUpdate(ctx, false).catch((e) => log.warn(`update check failed: ${e}`));
   autoAttach()
@@ -377,7 +476,7 @@ export function activate(ctx: vscode.ExtensionContext) {
           vscode.window.showInformationMessage('FlowLens: attach cannot load the recorder. Start the app with launch, or from a new terminal.');
         if (!(hookEnv && c.request === 'launch' && /coreclr|dotnet|iisexpress/.test(String(c.type)))) return c;
         const prev = String(c.env?.DOTNET_STARTUP_HOOKS ?? '');
-        return { ...c, env: { ...c.env, ...hookEnv, DOTNET_STARTUP_HOOKS: prev && !prev.includes(hookEnv.DOTNET_STARTUP_HOOKS) ? `${hookEnv.DOTNET_STARTUP_HOOKS};${prev}` : hookEnv.DOTNET_STARTUP_HOOKS } };
+        return { ...c, env: { ...c.env, ...hookEnv, DOTNET_STARTUP_HOOKS: prev && !prev.includes(hookEnv.DOTNET_STARTUP_HOOKS) ? `${hookEnv.DOTNET_STARTUP_HOOKS}${hookSep}${prev}` : hookEnv.DOTNET_STARTUP_HOOKS } };
       },
     }),
     // Saved file → refresh its boxes (code and line numbers) in the open diagram.
@@ -443,7 +542,9 @@ export function activate(ctx: vscode.ExtensionContext) {
       );
       if (pick) await openEntry(pick.e);
     }),
-    vscode.commands.registerCommand('flowlens.replayRequest', () => replay(ctx, ui)),
+    vscode.commands.registerCommand('flowlens.replayRequest', async () => {
+      if (await beforeRun()) await replay(ctx, ui);
+    }),
     vscode.commands.registerCommand('flowlens.forgetToken', async () => {
       await ctx.secrets.delete('flowlens.token');
       ui.token();
@@ -490,13 +591,16 @@ export function activate(ctx: vscode.ExtensionContext) {
         { location: vscode.ProgressLocation.Window, title: 'FlowLens: mapping spans to code' },
         () => traceFlow(pick.runs),
       );
-      open({ type: 'graph:load', flow });
+      requestMap = { flow };
+      mapView = 'request';
+      open({ type: 'graph:load', flow, view: 'request', canCode: true });
     }),
     vscode.commands.registerCommand('flowlens.openFlow', async () => {
       const flow = await loadFlow();
       if (flow) {
         known.clear();
-        open({ type: 'graph:load', flow });
+        mapView = flow.timeline ? 'request' : 'code';
+        open({ type: 'graph:load', flow, view: mapView, canCode: true });
       }
     }),
     vscode.debug.onDidChangeBreakpoints(sendBreakpoints),
@@ -567,7 +671,10 @@ async function route(msg: ToExtension) {
     case 'flow:ai':
       return askAi(msg.flow, msg.mode);
     case 'request:run':
-      return run(ext, msg.request, ui);
+      if (await beforeRun()) return run(ext, msg.request, ui);
+      return;
+    case 'view:map':
+      return showMap(msg.view);
     case 'endpoints:list': {
       const recent = await recentLabels(ext);
       const list = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).map((e) => ({
@@ -589,7 +696,9 @@ async function route(msg: ToExtension) {
       const hidden = one?.request && !raw && /\[redacted\]/.test(one.request.url + one.request.body);
       const hours = config().get('keepRequestsHours', 24);
       const note = hidden ? `${shown.note} · secrets hidden (originals are kept ${hours} h): fill in the [redacted] values before ▶ Run` : shown.note;
-      initial = { type: 'graph:load', flow: shown.flow, note };
+      requestMap = { flow: shown.flow, note };
+      mapView = 'request';
+      initial = { type: 'graph:load', flow: shown.flow, note, view: 'request', canCode: true };
       bar.clear();
       post(initial);
       if (one?.request) toBar({ type: 'run:target', request: raw ?? one.request });

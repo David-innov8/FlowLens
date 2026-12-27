@@ -2,12 +2,13 @@
 
 See your app as a clickable diagram of methods (boxes) and calls (arrows), with the code inside each box.
 
-- **▶ Flow** — click it above a controller action, handler or hub method (or right-click any method → Show Flow From Here). Click `+` on a box to see what it calls.
+- **▶ Flow** — click it above a controller action, handler or hub method (or right-click any method → Show Flow From Here). Click `+` on a box to see what it calls. This is the **full code map**: methods as boxes, arrows for who calls whom.
 - **Breakpoints** — click a line number in a box; it stays in sync with the editor.
 - **Debugging** — the paused call path lights up, one colour per thread/goroutine.
 - **Entry Points** — `FlowLens: Show Entry Points` lists HTTP endpoints (ASP.NET, Go, Express, Flask/FastAPI, Spring), gRPC services and SignalR hub methods.
 - **Recording** — draws what a real request did, with timings. .NET 8+ apps started from the editor are recorded with no setup; others send OpenTelemetry traces to `http://localhost:4318` (`FlowLens: Start Recording Requests`).
-- **Find slow spots** — `FlowLens: Send Test Request` calls an endpoint of your locally running app (1, 10 or 50×) and opens the recorded flow: red boxes = where the time goes, ⚠ = repeated SQL/HTTP (N+1), different queries or HTTP calls that ran one after another, or a far-away database. Change code, then `Replay Last Test Request` shows `(+/− ms)` per box. Recorded traffic with several runs of one endpoint can be opened as an average too.
+- **Find slow spots** — `FlowLens: Send Test Request` calls an endpoint of your locally running app (1, 10 or 50×) and opens the **request map**: the path that ran, including database queries, red boxes = where the time goes, ⚠ = repeated SQL/HTTP (N+1), different queries or HTTP calls that ran one after another, or a far-away database. Change code, then `Replay Last Test Request` shows `(+/− ms)` per box. Recorded traffic with several runs of one endpoint can be opened as an average too. Before ▶ Run, if the language tools for the full code map are missing, FlowLens asks whether to install them. You can install, or run anyway and only see the request map.
+- **Code map or request map** — the diagram toolbar has **Code map** and **Request map**. After a run, Code map puts that request on your code: method boxes in code order, with timings, heat and SQL on the methods that ran. Request map is only the path that ran, slowest calls first. ▶ Run keeps the map you picked. Switch any time after a run.
 - **Share** — save as `.flowlens.json`, copy as Mermaid, or export PNG.
 - **AI** — Explain / Ask about the flow on screen (uses the editor's language model, or copies the prompt). Turn off with `"flowlens.ai.enabled": false`.
 - **History and before/after** — every recorded ▶ Run is kept 30 days in hidden editor storage (AES-256-GCM encrypted via OS keychain, outside your repo so `docker build` and git never touch it; timings, the code of each box at that moment, git commit — no tokens or bodies). `History` replays any of them; tick two to compare: `+/−ms` on every box and "412 ms → 96 ms · 23 → 2 SQL · 4.3× faster". Playback goes down to 0.1× speed.
@@ -33,9 +34,9 @@ Or in the editor: Extensions view → `…` menu → **Install from VSIX…**. T
 
 ## Requirements
 
-A language extension with call hierarchy for your language, e.g. C# (`ms-dotnettools.csharp` 2.140+), Go (`golang.go`), TypeScript (built in), Python, Java. On startup FlowLens looks at the project and, if those tools are missing, asks to download them and shows a progress notice. TypeScript and JavaScript already ship with the editor.
+A language extension with call hierarchy for your language, e.g. C# (`ms-dotnettools.csharp` 2.140+), Go (`golang.go`), TypeScript (built in), Python, Java. Those tools draw the **full code map**. On startup, and again before ▶ Run, FlowLens looks at the project and, if the tools are missing, asks to download them and shows a progress notice. You can skip and still record a request: you then see the path that ran and the times, without the full method tree. TypeScript and JavaScript already ship with the editor.
 
-Debugging in Cursor: Microsoft's C# debugger is licensed for VS Code only; use Cursor's own C# extension/debugger there. FlowLens downloads Cursor's C# tools on Cursor, and Microsoft's C# tools on VS Code.
+The full code map needs Microsoft C# (`ms-dotnettools.csharp`). FlowLens asks to download that package. Cursor's store does not list it, so FlowLens downloads the Microsoft package file and installs it.
 
 ## Recording setup
 
