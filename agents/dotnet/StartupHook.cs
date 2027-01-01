@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -48,6 +49,8 @@ static class Recorder
     static string host = "", path = "/v1/traces", service = "";
     static int port;
     static Timer? timer;
+    static string hookId = "";
+    static long lastSearch;
 
     public static void Start()
     {
@@ -58,7 +61,11 @@ static class Recorder
         if (uri.Scheme != Uri.UriSchemeHttp || uri.Host is not ("127.0.0.1" or "localhost" or "::1") || uri.Port <= 0) return;
         if (uri.AbsolutePath.IndexOfAny(['\r', '\n', ' ', '\t']) >= 0) return;
         (host, port) = (uri.Host, uri.Port);
-        if (uri.AbsolutePath.Length > 1) path = $"{uri.AbsolutePath.TrimEnd('/')}/v1/traces";
+        if (uri.AbsolutePath.Length > 1)
+        {
+            path = $"{uri.AbsolutePath.TrimEnd('/')}/v1/traces";
+            hookId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uri.AbsolutePath.Trim('/'))))[..16].ToLowerInvariant();
+        }
 
         ActivitySource.AddActivityListener(new ActivityListener
         {
@@ -215,22 +222,38 @@ static class Recorder
         {
             var spans = new List<Span>();
             while (spans.Count < 1000 && Queue.TryDequeue(out var s)) spans.Add(s);
-            Post(Json(spans));
+            var body = Json(spans);
+            if (Post(port, body) || hookId == "" || Environment.TickCount64 - lastSearch < 5000) return;
+            lastSearch = Environment.TickCount64;
+            // The editor window reloaded on another port: find the one that owns this recorder's key.
+            var home = Environment.GetEnvironmentVariable("FLOWLENS_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".flowlens");
+            foreach (var file in Directory.GetFiles(Path.Combine(home, "windows"), "*.json"))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                if (!doc.RootElement.TryGetProperty("hook", out var id) || id.GetString() != hookId) continue;
+                var moved = doc.RootElement.GetProperty("port").GetInt32();
+                if (moved != port && moved is > 0 and < 65536 && Post(moved, body)) { port = moved; return; }
+            }
         }
         catch { } // FlowLens not recording: drop
         finally { Monitor.Exit(Sending); }
     }
 
     // A raw socket instead of HttpClient, so sending never shows up as an outgoing call in the recording.
-    static void Post(byte[] body)
+    static bool Post(int to, byte[] body)
     {
-        using var tcp = new TcpClient { SendTimeout = 2000, ReceiveTimeout = 2000 };
-        tcp.Connect(host, port);
-        using var stream = tcp.GetStream();
-        stream.Write(Encoding.ASCII.GetBytes(
-            $"POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"));
-        stream.Write(body);
-        stream.ReadByte();
+        try
+        {
+            using var tcp = new TcpClient { SendTimeout = 2000, ReceiveTimeout = 2000 };
+            tcp.Connect(host, to);
+            using var stream = tcp.GetStream();
+            stream.Write(Encoding.ASCII.GetBytes(
+                $"POST {path} HTTP/1.1\r\nHost: {host}:{to}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"));
+            stream.Write(body);
+            var status = new byte[12]; // "HTTP/1.1 200"
+            return stream.ReadAtLeast(status, 12, false) == 12 && status[9] == '2';
+        }
+        catch { return false; }
     }
 
     static string Nanos(DateTime t) => ((t - DateTime.UnixEpoch).Ticks * 100).ToString(CultureInfo.InvariantCulture);

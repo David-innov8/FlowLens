@@ -1,27 +1,28 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { connect } from 'node:net';
+import { basename, dirname, join } from 'node:path';
 import * as vscode from 'vscode';
 import { findEntryPoints, resolveEntry, type EntryPoint } from './entrypoints';
 import { expand, known, localFile, methodAt, methodKinds, relocate, rootAt } from './graph';
 import { compare, describeRun, listRuns, loadRawRequest, loadRun, pruneRuns } from './history';
 import { log } from './log';
-import { aiAllowed, claudeSetup, localTool, mcpConfig, startMcp, stopMcp } from './mcp';
+import { aiAllowed, claudeSetup, localTool, mcpConfig, onHappyPaths, startMcp, stopMcp } from './mcp';
 import { closePort, isRecording, isRequest, redact, startRecording, stopRecording, traces } from './otlp';
 import { announce, ask, peers, signReply, verifyPeer } from './windows';
 import { attachState, codeWithRun, dockerDotnetSetup, dotnetSetup, goSetup, hookBlocker, inMemoryTest, nodeSetup, traceFlow, traceLabel } from './recording';
-import { exampleBody, forgetAll, forgetExpired, isHttp, recentLabels, replay, run, saveToken, targetFor, tokenState, type RunUi } from './request';
-import { draftPaths, happyPrompt, type HappyStep } from './paths';
+import { appUrl, checkRecording, ensureRecording, exampleBody, forgetAll, forgetExpired, isHttp, loadPlan, rec, recentLabels, replay, run, saveToken, targetFor, tokenState, updatePlan, type RunUi } from './request';
+import { draftPaths, happyPrompt, hasGraphMap, type HappyStep } from './paths';
 import { askAi, copyMermaid, loadFlow, saveFlow, savePng } from './share';
 import { postBrowser, startBrowser, stopBrowser } from './browser';
-import { afterRun, codeMapOpen, retryResolve, type MapView } from './maps';
+import { afterRun, codeMapOpen, findEntry, flowRoot, retryResolve, type MapView } from './maps';
 import { csharpVsixUrl, missingTools, tools, type Tool } from './tools';
-import type { CallEdge, Frame, MethodNode, SavedFlow, ThreadStack, ToExtension, ToWebview } from './types';
+import type { CallEdge, Frame, MethodNode, RunResult, SavedFlow, TestRequest, ThreadStack, ToExtension, ToWebview } from './types';
 
 declare const __HOOK_SHA256__: string | undefined;
 const MAX_THREADS = 50;
-const hookToken = randomBytes(16).toString('hex'); // per-window RAM token for FLOWLENS_ENDPOINT (never the MCP secret)
+let hookToken = randomBytes(16).toString('hex'); // per-project token for FLOWLENS_ENDPOINT, kept in the OS keychain (never the MCP secret)
 
 let panel: vscode.WebviewPanel | undefined;
 let initial: ToWebview | undefined; // what a freshly loaded webview should show
@@ -52,10 +53,33 @@ let showMap = async (_view: 'code' | 'request') => {};
 let openBrowser = async () => {};
 let codeRoot: MethodNode | undefined;
 let codeEntry: EntryPoint | undefined;
-let requestMap: { flow: SavedFlow; note?: string } | undefined;
+let codeLabel: string | undefined; // endpoint of codeEntry / codeRoot
+let requestMap: { flow: SavedFlow; note?: string; label?: string; linked?: boolean } | undefined; // linked: codeEntry / codeRoot belong to this request
 let mapView: MapView = 'code';
 let happy: HappyStep[] = [];
 let happyRun = '';
+let rerunning = false;
+let attached: Promise<void>;
+let heard = false; // recordings arrived since the last check
+let rechecked = 0;
+
+async function stepRequest(step: HappyStep) {
+  const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === step.label);
+  const target = entry && (await targetFor(ext, entry));
+  if (!target) return;
+  const req = { ...target.request, body: step.body || target.request.body };
+  if (step.path) {
+    const base = new URL(req.url);
+    const next = URL.canParse(step.path, base) ? new URL(step.path, base) : undefined;
+    if (next?.origin === base.origin) req.url = next.toString();
+  }
+  return req;
+}
+
+async function sendPaths(quiet = false) {
+  const plan = await loadPlan(ext);
+  post({ type: 'paths', steps: happy, rerun: plan.runs.length || plan.steps.filter((s) => !s.needs).length, quiet });
+}
 let ownPort: number | undefined; // this window's recording port
 let outside = false; // this window also has the shared port for apps outside the editor
 const sendConfig = () => post({ type: 'config', ai: trusted() && aiAllowed(), hide: hidden(), attach: !!hookEnv });
@@ -159,6 +183,7 @@ export function activate(ctx: vscode.ExtensionContext) {
   const onSpans = (spans: number, error?: string) => {
     if (error) log.error(`bad OTLP payload: ${error}`);
     else log.trace(`received ${spans} spans`);
+    if (spans && rec.state === 'off') heard = true;
     updateStatus();
   };
   // Other FlowLens windows: spans of their requests, agent tool calls, "give me the port for outside apps".
@@ -195,6 +220,15 @@ export function activate(ctx: vscode.ExtensionContext) {
     const hide = config().get('recording.hideSecrets', true);
     if (!ownPort) {
       const last = ctx.workspaceState.get<number>('flowlens.ownPort', 0); // same port as last time: running apps keep working
+      // Same key too: terminals and running apps keep the one they started with across reloads.
+      const keyName = `flowlens.hook.${ctx.storageUri ? basename(dirname(ctx.storageUri.fsPath)) : 'global'}`;
+      try {
+        const saved = await ctx.secrets.get(keyName);
+        if (saved && /^[0-9a-f]{32}$/.test(saved)) hookToken = saved;
+        else await ctx.secrets.store(keyName, hookToken);
+      } catch (e) {
+        log.warn(`could not keep the recording key: ${e}`);
+      }
       const hookPath = `/${hookToken}/v1/traces`;
       ownPort = await startRecording(last, '127.0.0.1', hide, onSpans, peerApi, hookPath).catch(() =>
         startRecording(0, '127.0.0.1', hide, onSpans, peerApi, hookPath),
@@ -227,7 +261,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         else if (!quiet) vscode.window.showErrorMessage(`FlowLens: can't listen on ${host}:${port} (${e}). Change "flowlens.recording.port" or "flowlens.recording.host".`);
       }
     }
-    announce(ownPort, outside);
+    announce(ownPort, outside, hookToken);
     updateStatus();
     if (quiet || !outside) return;
     // Auto-forwards the port when running over SSH, WSL or Dev Containers.
@@ -362,11 +396,39 @@ export function activate(ctx: vscode.ExtensionContext) {
       });
   };
   ext = ctx;
+  onHappyPaths(async (steps) => {
+    // Agents often save the list again after testing: keep the results already shown.
+    happy = steps.map((s) => {
+      const was = happy.find((h) => h.label === s.label);
+      return was?.summary ? { ...s, ok: was.ok, summary: was.summary } : s;
+    });
+    await updatePlan(ctx, (p) => ({ ...p, steps }));
+    await sendPaths();
+  });
+  rec.changed = () => post({ type: 'rec', state: rec.state, url: rec.url });
+  const watch = setInterval(() => {
+    if (!panel || !rec.url || rec.state === 'checking' || !isRecording()) return;
+    const u = new URL(rec.url);
+    const sock = connect({ host: u.hostname.replace(/[[\]]/g, ''), port: Number(u.port) || (u.protocol === 'https:' ? 443 : 80), timeout: 1000 });
+    let up = false;
+    sock.on('connect', () => ((up = true), sock.destroy())).on('timeout', () => sock.destroy()).on('error', () => {});
+    sock.on('close', () => {
+      if (up !== (rec.state !== 'down') || (heard && rec.state === 'off' && Date.now() - rechecked > 30_000)) {
+        rechecked = Date.now();
+        void checkRecording(rec.url, ui);
+      }
+      heard = false;
+    });
+  }, 5000);
   ui = {
     record,
     show: (flow, request) => {
-      requestMap = { flow };
+      requestMap = { flow, label: request.label, linked: codeLabel === request.label };
       toBar({ type: 'run:target', request });
+      if (!requestMap.linked) {
+        codeRoot = codeEntry = codeLabel = undefined;
+        if (mapView === 'code' && panel) return void showMap('code').catch((e) => log.warn(`code map: ${e}`));
+      }
       const next = afterRun(mapView, !!panel, !!codeRoot, !!codeEntry);
       if (next === 'keep') return void paintCode().catch((e) => log.warn(`code map: ${e}`));
       if (next === 'retry') return void openEndpoint(codeEntry!, true);
@@ -375,16 +437,18 @@ export function activate(ctx: vscode.ExtensionContext) {
     },
     result: (result) => {
       toBar({ type: 'run:result', ...result });
-      if (!happyRun) return;
-      happy = happy.map((s) => (s.label === happyRun ? { ...s, ok: result.ok, summary: result.summary, needs: result.needsToken ? 'token' : s.needs } : s));
+      if (happyRun) happy = happy.map((s) => (s.label === happyRun ? { ...s, ok: result.ok, summary: result.summary, needs: result.needsToken ? 'token' : s.needs } : s));
+      void sendPaths(!happyRun);
       happyRun = '';
-      post({ type: 'paths', steps: happy });
     },
     token: async () => post({ type: 'token:state', ...(await tokenState(ctx)) }),
   };
   // Diagram starts at an HTTP endpoint → fill the Run bar with it (and its last answer).
-  const offerRun = async (root: MethodNode | undefined, entry?: EntryPoint) => {
+  const offerRun = async (root: MethodNode | undefined, entry?: EntryPoint, keepRun = false) => {
     entry ??= root && (await findEntryPoints(vscode.Uri.parse(root.uri))).find((e) => e.uri.toString() === root.uri && e.pos.line >= root.range.start && e.pos.line <= root.range.end);
+    if (entry && root && codeRoot?.id === root.id) codeLabel = entry.label;
+    const kept = bar.get('run:target');
+    if (keepRun && kept?.type === 'run:target' && kept.request.label === entry?.label) return;
     const target = entry && (await targetFor(ctx, entry));
     const shown = initial?.type === 'graph:init' ? initial.node.id : initial?.type === 'graph:load' ? initial.flow.root : undefined;
     if (!target || shown !== root?.id) return;
@@ -394,7 +458,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   const openEntry = async (e: EntryPoint, keepRun = false) => {
     known.clear();
     codeEntry = e;
+    codeLabel = e.label;
     codeRoot = undefined;
+    if (!keepRun && requestMap) requestMap.linked = requestMap.label === e.label;
     let root = await resolveEntry(e);
     if (!root && retryResolve(e.kind)) {
       await new Promise((r) => setTimeout(r, 800)); // C# tools may still be starting
@@ -416,13 +482,13 @@ export function activate(ctx: vscode.ExtensionContext) {
       const node: MethodNode = { id: `${e.uri}#${line}`, name: e.label, detail: e.description, uri: e.uri.toString(), range: { start: line, end: line }, code: '', external: false, isInterface: false, spanOnly: true };
       mapView = 'code';
       open({ type: 'graph:load', flow: { root: node.id, nodes: [node], edges: [], expanded: [], pinned: [] }, view: 'code', canCode: true }, keepRun);
-      return offerRun(node, e);
+      return offerRun(node, e, keepRun);
     } else {
       vscode.window.showTextDocument(e.uri, { selection: new vscode.Range(e.pos, e.pos) });
       vscode.window.showInformationMessage(`FlowLens: ${e.label} is an inline lambda outside any method (e.g. top-level Program.cs), so there is no method box to start from.`);
       return;
     }
-    await offerRun(root, e);
+    await offerRun(root, e, keepRun);
   };
   openEndpoint = openEntry;
   showMap = async (view) => {
@@ -432,7 +498,24 @@ export function activate(ctx: vscode.ExtensionContext) {
       return;
     }
     mapView = 'code';
-    const lang = codeRoot?.uri.endsWith('.cs') || codeEntry ? 'csharp' : vscode.window.activeTextEditor?.document.languageId;
+    const req = requestMap;
+    if (req && !req.linked) {
+      let entry = req.label ? findEntry(await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp))), req.label) : undefined;
+      if (entry?.kind === 'inline' && !(await resolveEntry(entry))) entry = undefined; // top-level lambda: no method box
+      const first = entry ? undefined : flowRoot(req.flow);
+      const root = first && ((await methodAt(vscode.Uri.parse(first.uri), first.range.start)) ?? first);
+      if (req !== requestMap) return;
+      if (!entry && !root) {
+        mapView = 'request';
+        open({ type: 'graph:load', flow: req.flow, note: req.note, view: 'request', canCode: true }, true);
+        return void vscode.window.showInformationMessage('FlowLens: no method in this project matches this request, so it only has a request map.');
+      }
+      codeEntry = entry;
+      codeRoot = root;
+      codeLabel = entry?.label ?? req.label;
+      req.linked = true;
+    }
+    const lang = codeRoot?.uri.endsWith('.cs') || codeEntry?.uri.path.endsWith('.cs') ? 'csharp' : vscode.window.activeTextEditor?.document.languageId;
     const tool = tools(vscode.env.appName.toLowerCase().includes('cursor')).find((t) => t.lang === lang);
     if (tool && !tool.ready.some((id) => vscode.extensions.getExtension(id))) {
       await ensureTools([tool.lang]);
@@ -449,7 +532,8 @@ export function activate(ctx: vscode.ExtensionContext) {
   };
 
   if (config().get('checkForUpdates', false)) checkForUpdate(ctx, false).catch((e) => log.warn(`update check failed: ${e}`));
-  autoAttach()
+  attached = autoAttach();
+  attached
     .then(() => firstRun())
     .catch((e) => log.warn(`auto-recording setup failed: ${e}`));
   const prune = () => {
@@ -467,6 +551,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     { dispose: stopBrowser },
     { dispose: () => announce(undefined, false) },
     { dispose: () => clearInterval(hourly) },
+    { dispose: () => clearInterval(watch) },
     { dispose: () => stopMcp(false) }, // other windows still serve agents at the same address
     vscode.commands.registerCommand('flowlens.setupClaude', async () => {
       if (!trusted() || !aiAllowed()) return vscode.window.showInformationMessage('FlowLens: AI is turned off in this workspace, so agents get no access.');
@@ -527,6 +612,10 @@ export function activate(ctx: vscode.ExtensionContext) {
       const editor = vscode.window.activeTextEditor;
       known.clear();
       const root = uri && pos ? await rootAt(uri, pos) : editor && (await rootAt(editor.document.uri, editor.selection.active));
+      if (root) {
+        codeEntry = codeLabel = undefined;
+        if (requestMap) requestMap.linked = false;
+      }
       openRoot(root);
       offerRun(root).catch((e) => log.warn(`run bar: ${e}`));
     }),
@@ -588,6 +677,8 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand('flowlens.forgetAll', async () => {
       await forgetAll(ctx);
       bar.clear();
+      happy = [];
+      void sendPaths(true);
       ui.token();
       vscode.window.showInformationMessage('FlowLens: saved test requests, answers and token removed.');
     }),
@@ -626,7 +717,10 @@ export function activate(ctx: vscode.ExtensionContext) {
         { location: vscode.ProgressLocation.Window, title: 'FlowLens: mapping spans to code' },
         () => traceFlow(pick.runs),
       );
-      requestMap = { flow };
+      const { name, attrs } = pick.runs[0].reduce((a, b) => (a.start <= b.start ? a : b));
+      const verb = attrs['http.request.method'] ?? attrs['http.method'];
+      const path = attrs['http.route'] ?? attrs['url.path'] ?? attrs['http.target'];
+      requestMap = { flow, label: verb && path ? `${verb} ${String(path).split('?')[0]}` : name };
       mapView = 'request';
       open({ type: 'graph:load', flow, view: 'request', canCode: true });
     }),
@@ -635,6 +729,8 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (flow) {
         known.clear();
         mapView = flow.timeline ? 'request' : 'code';
+        requestMap = flow.timeline ? { flow } : undefined;
+        codeEntry = codeRoot = codeLabel = undefined;
         open({ type: 'graph:load', flow, view: mapView, canCode: true });
       }
     }),
@@ -644,6 +740,23 @@ export function activate(ctx: vscode.ExtensionContext) {
       if (s === shownSession) post({ type: 'debug:clear' });
     }),
   );
+}
+
+async function askHappy() {
+  if (!trusted() || !aiAllowed()) return vscode.window.showInformationMessage('FlowLens: AI is off. The starter list is still here.');
+  if ((await vscode.window.showInformationMessage('FlowLens: ask the agent to scan the code and fill happy-path bodies?', 'Ask agent')) !== 'Ask agent') return;
+  if (!(await ensureRecording(await appUrl(ext), ui, true))) return;
+  await updatePlan(ext, (p) => ({ ...p, fresh: true }));
+  const prompt = happyPrompt(happy, hasGraphMap(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath), vscode.workspace.name);
+  await vscode.env.clipboard.writeText(prompt);
+  try {
+    if (/cursor/i.test(vscode.env.appName))
+      await vscode.commands.executeCommand('composer.createNew', { partialState: { text: prompt }, autoSubmit: true, focusMainInputBox: true });
+    else await vscode.commands.executeCommand('workbench.action.chat.open', { query: prompt });
+    vscode.window.showInformationMessage('FlowLens: the agent is scanning. Happy paths updates when it finishes.');
+  } catch {
+    vscode.window.showInformationMessage('FlowLens: happy-path prompt copied. Paste it in chat.');
+  }
 }
 
 async function handle(msg: ToExtension, fromBrowser = false) {
@@ -658,6 +771,18 @@ async function handle(msg: ToExtension, fromBrowser = false) {
 async function route(msg: ToExtension, fromBrowser = false) {
   switch (msg.type) {
     case 'ready':
+      loadPlan(ext).then((plan) => {
+        if (!happy.length) happy = plan.steps;
+        if (plan.steps.length || plan.runs.length) return sendPaths(true);
+      });
+      if (trusted())
+        (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp))).then(async (all) => {
+          if (!all.length) return;
+          await attached;
+          const url = rec.url || (await appUrl(ext));
+          post({ type: 'rec', state: 'checking', url });
+          await checkRecording(url, ui);
+        });
       if (fromBrowser) {
         if (initial) postBrowser(initial);
         bar.forEach(postBrowser);
@@ -744,7 +869,7 @@ async function route(msg: ToExtension, fromBrowser = false) {
       const hidden = one?.request && !raw && /\[redacted\]/.test(one.request.url + one.request.body);
       const hours = config().get('keepRequestsHours', 24);
       const note = hidden ? `${shown.note} · secrets hidden (originals are kept ${hours} h): fill in the [redacted] values before ▶ Run` : shown.note;
-      requestMap = { flow: shown.flow, note };
+      requestMap = { flow: shown.flow, note, label: runs.reduce((a, b) => (a.at < b.at ? b : a)).label };
       mapView = 'request';
       initial = { type: 'graph:load', flow: shown.flow, note, view: 'request', canCode: true };
       bar.clear();
@@ -757,17 +882,22 @@ async function route(msg: ToExtension, fromBrowser = false) {
       const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === msg.label);
       return entry && openEndpoint(entry);
     }
-    case 'paths:scan': {
-      const all = await (endpoints ??= findEntryPoints().then((list) => list.filter(isHttp)));
-      happy = draftPaths(
-        await Promise.all(all.map(async (e) => ({ label: e.label, body: /^(POST|PUT|PATCH) /.test(e.label) ? await exampleBody(e).catch(() => '{}') : '' }))),
-      );
-      return post({ type: 'paths', steps: happy });
-    }
+    case 'paths:open':
+    case 'paths:scan':
     case 'paths:ask': {
-      if (!happy.length) await route({ type: 'paths:scan' });
-      await vscode.env.clipboard.writeText(happyPrompt(happy));
-      return vscode.window.showInformationMessage('FlowLens: happy-path prompt copied. Paste it in chat for the agent.');
+      const plan = await loadPlan(ext);
+      if (msg.type === 'paths:open' && (plan.steps.length || plan.runs.length)) {
+        if (!happy.length) happy = plan.steps;
+        return sendPaths();
+      }
+      if (msg.type !== 'paths:ask' || !happy.length) {
+        const all = await (endpoints ??= findEntryPoints().then((list) => list.filter(isHttp)));
+        happy = draftPaths(
+          await Promise.all(all.map(async (e) => ({ label: e.label, body: /^(POST|PUT|PATCH) /.test(e.label) ? await exampleBody(e).catch(() => '{}') : '' }))),
+        );
+        await sendPaths();
+      }
+      return askHappy();
     }
     case 'paths:run': {
       const entry = (await (endpoints ??= findEntryPoints().then((all) => all.filter(isHttp)))).find((e) => e.label === msg.label);
@@ -775,11 +905,60 @@ async function route(msg: ToExtension, fromBrowser = false) {
       await openEndpoint(entry);
       const step = happy.find((s) => s.label === msg.label);
       if (step?.needs) return vscode.window.showInformationMessage(`FlowLens: fill ${step.needs} for ${msg.label}, then ▶ Run.`);
-      const target = await targetFor(ext, entry);
-      if (!target || !(await beforeRun())) return;
+      const req = await stepRequest(step ?? { label: msg.label, body: '' });
+      if (!req || !(await beforeRun())) return;
       happyRun = msg.label;
-      return run(ext, { ...target.request, body: step?.body || target.request.body }, ui);
+      return run(ext, req, ui);
     }
+    case 'plan:rerun': {
+      if (rerunning || !trusted()) break;
+      rerunning = true;
+      try {
+        const plan = await loadPlan(ext);
+        // The agent's real requests, else the ready steps of its list.
+        const list = plan.runs.length ? plan.runs : (await Promise.all(plan.steps.filter((s) => !s.needs).map(stepRequest))).filter((r): r is TestRequest => !!r);
+        if (!list.length) return void vscode.window.showInformationMessage('FlowLens: no saved test plan yet. Ask the agent to run one from Happy paths.');
+        if (!(await beforeRun()) || !(await ensureRecording(list[0].url, ui, true))) return;
+        const writes = list.filter((r) => r.verb !== 'GET').length;
+        const ok = await vscode.window.showWarningMessage(
+          `Rerun ${list.length} saved request${list.length === 1 ? '' : 's'}?`,
+          { modal: true, detail: `${writes ? `${writes} of them can change data in your app. ` : ''}They are sent in the same order, with the same bodies and ids.` },
+          'Rerun',
+        );
+        if (ok !== 'Rerun') return;
+        let passed = 0, recorded = 0, done = 0;
+        let shown: [SavedFlow, TestRequest] | undefined;
+        let lastResult: RunResult | undefined;
+        await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'FlowLens: rerunning test plan', cancellable: true }, async (progress, cancel) => {
+          for (const req of list) {
+            if (cancel.isCancellationRequested) break;
+            progress.report({ increment: 100 / list.length, message: `${done + 1}/${list.length} ${req.label}` });
+            // An unreachable app leaves an error popup open: move on as soon as the result is in.
+            const r = await new Promise<RunResult | undefined>((next) =>
+              void run(ext, req, { ...ui, show: (flow, sent) => void (shown = [flow, sent]), result: next }).catch(() => next(undefined)),
+            );
+            if (!r?.sent) break;
+            done++;
+            if (r.ok) passed++;
+            if (r.recorded) recorded++;
+            if (shown?.[1].label === req.label) lastResult = r;
+            happy = happy.map((s) => (s.label === req.label ? { ...s, ok: r.ok, summary: r.summary } : s));
+            await sendPaths(true);
+          }
+        });
+        if (shown) {
+          ui.show(...shown);
+          if (lastResult) toBar({ type: 'run:result', ...lastResult });
+        }
+        await sendPaths();
+        vscode.window.showInformationMessage(`FlowLens: reran ${done}/${list.length} requests · ${passed} passed · ${recorded} recorded. Open History to replay them.`);
+      } finally {
+        rerunning = false;
+      }
+      return;
+    }
+    case 'rec:check':
+      return void (await checkRecording(await appUrl(ext), ui));
     case 'token:set':
       if (!trusted()) break;
       await saveToken(ext, msg.token);

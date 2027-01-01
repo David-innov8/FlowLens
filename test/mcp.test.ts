@@ -45,6 +45,8 @@ test('MCP server: needs the secret, lists runs, gives findings and boxes without
       'flowlens_get_findings',
       'flowlens_get_box',
       'flowlens_list_endpoints',
+      'flowlens_code_map',
+      'flowlens_set_happy_paths',
       'flowlens_run',
       'flowlens_history',
       'flowlens_compare',

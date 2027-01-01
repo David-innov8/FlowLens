@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { afterRun, canOpenRequest, codeMapOpen, paintRun, rankCall, retryResolve } from '../src/maps';
+import { afterRun, canOpenRequest, codeMapOpen, findEntry, flowRoot, paintRun, rankCall, retryResolve } from '../src/maps';
 import type { MethodNode, SavedFlow } from '../src/types';
 
 const box = (id: string, name: string, extra: Partial<MethodNode> = {}): MethodNode => ({
@@ -29,6 +29,65 @@ test('Code map re-opens the entry before a stale root', () => {
   assert.equal(codeMapOpen(true, false), 'entry');
   assert.equal(codeMapOpen(false, true), 'root');
   assert.equal(codeMapOpen(false, false), 'none');
+});
+
+test('Code map finds the endpoint that belongs to a request', () => {
+  const list = ['POST /api/Auth/login', 'GET /api/orders/{id}', 'GET /api/orders/mine', 'GET /users/:id'].map((label) => ({ label }));
+  assert.equal(findEntry(list, 'POST /api/Auth/login')?.label, 'POST /api/Auth/login');
+  assert.equal(findEntry(list, 'POST api/auth/login/')?.label, 'POST /api/Auth/login');
+  assert.equal(findEntry(list, 'GET /api/orders/42')?.label, 'GET /api/orders/{id}');
+  assert.equal(findEntry(list, 'GET /api/orders/mine')?.label, 'GET /api/orders/mine');
+  assert.equal(findEntry(list, 'GET /users/7')?.label, 'GET /users/:id');
+  assert.equal(findEntry(list, 'DELETE /api/orders/42'), undefined);
+  assert.equal(findEntry(list), undefined);
+});
+
+test('a request with no matching endpoint starts its Code map at the first method it ran', () => {
+  const flow: SavedFlow = {
+    root: 'span:http',
+    nodes: [box('repo', 'Find'), box('span:http', 'GET', { uri: '', spanOnly: true }), box('mw', 'Auth', { pipeline: true }), box('ctl', 'Get')],
+    edges: [
+      { from: 'span:http', to: 'mw', callSiteLines: [] },
+      { from: 'mw', to: 'ctl', callSiteLines: [] },
+      { from: 'ctl', to: 'repo', callSiteLines: [] },
+      { from: 'repo', to: 'ctl', callSiteLines: [] },
+    ],
+    expanded: [],
+    pinned: [],
+  };
+  assert.equal(flowRoot(flow)?.id, 'ctl');
+  assert.equal(flowRoot({ ...flow, edges: [] }), undefined);
+});
+
+test('Code map still shows a request whose first box is not the code root', () => {
+  const code = { nodes: [box('ctl', 'Get')], edges: [], expanded: ['ctl'] };
+  const sql = box('span:sql', 'SELECT Users', { uri: '', spanOnly: true });
+  const flow = (root: MethodNode): SavedFlow => ({
+    root: root.id,
+    nodes: [root, sql],
+    edges: [{ from: root.id, to: sql.id, callSiteLines: [] }],
+    expanded: [root.id],
+    pinned: [],
+    timeline: [{ id: root.id, start: 0, end: 5 }],
+  });
+  const folded = paintRun('ctl', code, flow(box('span:http', 'GET /x', { uri: '', spanOnly: true, timing: '5.0 ms' })));
+  assert.equal(folded.nodes.find((n) => n.id === 'ctl')?.timing, '5.0 ms');
+  assert.equal(folded.nodes.find((n) => n.id === 'ctl')?.name, 'Get');
+  assert.ok(!folded.nodes.some((n) => n.id === 'span:http'));
+  assert.deepEqual(folded.edges.map((e) => `${e.from}>${e.to}`), ['ctl>span:sql']);
+  assert.equal(folded.timeline?.[0].id, 'ctl');
+  const moved = paintRun('ctl', code, flow(box('old', 'Get')));
+  assert.ok(moved.edges.some((e) => e.from === 'ctl' && e.to === 'old'));
+});
+
+test('every way of opening a request tells Code map which endpoint it belongs to', () => {
+  const ext = readFileSync('src/extension.ts', 'utf8');
+  assert.match(ext, /requestMap = \{ flow, label: request\.label, linked: codeLabel === request\.label \}/);
+  assert.match(ext, /requestMap = \{ flow: shown\.flow, note, label:/);
+  assert.match(ext, /requestMap = \{ flow, label: verb && path/);
+  assert.match(ext, /requestMap = flow\.timeline \? \{ flow \} : undefined/);
+  assert.match(ext, /if \(req && !req\.linked\)[\s\S]*findEntry\([\s\S]*flowRoot\(req\.flow\)[\s\S]*codeMapOpen\(/);
+  assert.match(ext, /flowlens\.showFlow[\s\S]{0,400}codeEntry = codeLabel = undefined/);
 });
 
 test('method endpoints retry resolve; inline lambdas do not', () => {

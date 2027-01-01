@@ -23,7 +23,7 @@ import { toPng } from 'html-to-image';
 import '@xyflow/react/dist/style.css';
 import './style.css';
 import { canOpenRequest, rankCall } from '../src/maps';
-import type { CallEdge, HappyStep, HistoryItem, MethodNode, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
+import type { CallEdge, HappyStep, HistoryItem, MethodNode, RecState, RunResult, SavedFlow, Step, TestRequest, ThreadStack, TokenState, ToExtension, ToWebview } from '../src/types';
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(msg: ToExtension): void });
 const hostBridge = window as unknown as {
@@ -304,6 +304,9 @@ function Flow() {
   const [showHistory, setShowHistory] = useState(false);
   const [happy, setHappy] = useState<HappyStep[]>();
   const [showPaths, setShowPaths] = useState(false);
+  const [rerun, setRerun] = useState(0);
+  const [rec, setRec] = useState<{ state: RecState; url: string }>();
+  const [showRec, setShowRec] = useState(false);
   const [ticked, setTicked] = useState<string[]>([]); // two runs to compare
   const [note, setNote] = useState<string>(); // what the diagram shows, e.g. a before/after summary
   const choose = (label: string) => {
@@ -319,6 +322,23 @@ function Flow() {
   const hit = useRef(0);
   const pendingCenter = useRef<string | undefined>(undefined); // box to centre once it is laid out
   const flow = useReactFlow();
+
+  // Cmd/Ctrl + scroll zooms around the pointer (React Flow zooms on pinch and Ctrl, not Cmd).
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      const pane = (e.target as Element).closest?.('.react-flow__renderer');
+      if (!e.metaKey || !pane || (e.target as Element).closest('.nowheel')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const r = pane.getBoundingClientRect();
+      const v = flow.getViewport();
+      const zoom = Math.min(2, Math.max(0.1, v.zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.002))));
+      const [x, y] = [e.clientX - r.left, e.clientY - r.top];
+      flow.setViewport({ x: x - ((x - v.x) * zoom) / v.zoom, y: y - ((y - v.y) * zoom) / v.zoom, zoom });
+    };
+    window.addEventListener('wheel', onWheel, { passive: false, capture: true });
+    return () => window.removeEventListener('wheel', onWheel, { capture: true });
+  }, [flow]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -433,7 +453,10 @@ function Flow() {
         setHistory(m.list);
       } else if (m.type === 'paths') {
         setHappy(m.steps);
-        setShowPaths(true);
+        setRerun(m.rerun ?? 0);
+        if (!m.quiet) setShowPaths(true);
+      } else if (m.type === 'rec') {
+        setRec(m);
       } else if (m.type === 'token:state') {
         setToken(m);
       } else if (m.type === 'run:result') {
@@ -849,6 +872,9 @@ function Flow() {
           nodesConnectable={false}
           onlyRenderVisibleElements={!exporting}
           minZoom={0.1}
+          panOnScroll
+          panOnScrollSpeed={1}
+          zoomOnScroll={false}
           forceColorMode={scheme}
           onNodeClick={(_, n) => {
             if (n.type !== 'method') return;
@@ -969,6 +995,14 @@ function Flow() {
                       ) : (
                         'Click a run to replay it · tick two to compare'
                       )}
+                      {rerun > 0 && ticked.length < 2 && (
+                        <>
+                          {' '}
+                          <button title="Send the agent's saved test requests again" onClick={() => (vscode.postMessage({ type: 'plan:rerun' }), setShowHistory(false))}>
+                            Rerun test plan ({rerun})
+                          </button>
+                        </>
+                      )}
                     </div>
                     {!history && <div className="hint">Loading…</div>}
                     {history?.length === 0 && <div className="hint">No saved runs yet — ▶ Run an endpoint first.</div>}
@@ -1001,9 +1035,9 @@ function Flow() {
               </div>
               <div className="picker">
                 <button
-                  title="Happy paths: login first, then create, then read. Click a step to run it."
+                  title="Happy paths: the agent scans the code, fills bodies, then you click a step to run it."
                   onClick={() => {
-                    if (!showPaths) vscode.postMessage({ type: 'paths:scan' });
+                    if (!showPaths) vscode.postMessage({ type: 'paths:open' });
                     setShowPaths(!showPaths);
                     setShowHistory(false);
                   }}
@@ -1016,11 +1050,16 @@ function Flow() {
                       <button className="primary" onClick={() => vscode.postMessage({ type: 'paths:scan' })}>
                         Scan
                       </button>{' '}
-                      <button onClick={() => vscode.postMessage({ type: 'paths:ask' })}>Ask agent</button>
-                      {' · '}Click a step to run it. FlowLens keeps the token.
+                      <button onClick={() => vscode.postMessage({ type: 'paths:ask' })}>Ask agent</button>{' '}
+                      {rerun > 0 && (
+                        <button title="Send the agent's saved test requests again" onClick={() => vscode.postMessage({ type: 'plan:rerun' })}>
+                          Rerun ({rerun})
+                        </button>
+                      )}
+                      {' · '}Agent scans the code and fills bodies. Click a step to run it. FlowLens keeps the token.
                     </div>
                     {!happy && <div className="hint">Finding endpoints…</div>}
-                    {happy?.length === 0 && <div className="hint">No HTTP endpoints found.</div>}
+                    {happy?.length === 0 && <div className="hint">{rerun ? 'The agent’s requests are saved. Click Rerun to send them again.' : 'No HTTP endpoints found.'}</div>}
                     {happy?.map((s) => (
                       <div
                         key={s.label}
@@ -1038,6 +1077,18 @@ function Flow() {
                   </div>
                 )}
               </div>
+              {rec && (
+                <button
+                  title={`Does ${rec.url} send recordings to FlowLens? Click to check again.`}
+                  onClick={() => {
+                    setShowRec(true);
+                    vscode.postMessage({ type: 'rec:check' });
+                  }}
+                >
+                  <span className={rec.state === 'on' ? 'ok' : rec.state === 'off' ? 'bad' : 'hint'}>●</span>{' '}
+                  {{ on: 'Recording on', off: 'Recording off', down: 'App not running', checking: 'Checking…' }[rec.state]}
+                </button>
+              )}
               <label title="List of every call, as a tree">
                 <input type="checkbox" checked={showTree} onChange={(e) => setShowTree(e.target.checked)} /> Tree
               </label>
@@ -1101,6 +1152,19 @@ function Flow() {
                 {THEMES[theme][0]}
               </button>
             </div>
+            {showRec && rec && (rec.state === 'off' || rec.state === 'down') && (
+              <div className="row hint">
+                {rec.state === 'down'
+                  ? `Nothing answers at ${rec.url}. Start your app.`
+                  : attach
+                    ? `${rec.url} answers but sends no recordings. Restart your app in a new terminal (or press F5).`
+                    : `${rec.url} answers but sends no recordings. Your app needs the one-time recording setup.`}
+                {(attach || rec.state === 'down') && <button onClick={() => vscode.postMessage({ type: 'terminal:new' })}>Open terminal</button>}
+                {rec.state === 'off' && <button onClick={() => vscode.postMessage({ type: 'setup:copy' })}>{attach ? 'Docker / other machine?' : 'Copy setup'}</button>}
+                <button onClick={() => vscode.postMessage({ type: 'rec:check' })}>Check again</button>
+                <button className="link" onClick={() => setShowRec(false)}>✕</button>
+              </div>
+            )}
             {note && <div className="row hint">📊 {note}</div>}
             {!target && (
               <div className="row">

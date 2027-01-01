@@ -25,7 +25,7 @@ export function isRequest(spans: Span[]) {
   const a = root?.attrs ?? {};
   const path = String(a['http.route'] ?? a['url.path'] ?? a['http.target'] ?? '');
   const server = a['http.route'] !== undefined || (path !== '' && a['url.full'] === undefined);
-  return server && !/(^|\/)(health\w*|healthz|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
+  return server && !/(^|\/)(health\w*|healthz|flowlens-check|ready|readiness|live|liveness|ping|metrics)(\/|$)/i.test(path);
 }
 
 const same = (a: string, b: string) => {

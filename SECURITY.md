@@ -89,10 +89,11 @@ This document lists every security weakness found during the FlowLens audit (Cri
   - Moved run history completely outside the project directory into VS Code's per-workspace hidden `storageUri` (`0o700` dir, `0o600` `.enc` files), encrypted at rest with AES-256-GCM backed by the OS keychain (`seal` / `unseal`).
   - `FlowLens: Forget All Saved Data` (`forgetAll`) wipes encrypted history alongside saved requests and tokens.
 
-### 13. Separate in-memory hook token & `.NET` DLL SHA-256 verification
+### 13. Separate hook token & `.NET` DLL SHA-256 verification
 - **Risk:** Reusing `~/.flowlens/secret` in `FLOWLENS_ENDPOINT` exposed the MCP master secret to every terminal child process (`process.env`), and `FlowLens.StartupHook.dll` was injected without checking if the DLL on disk had been modified.
 - **Fix (`src/extension.ts`, `esbuild.mjs`, `package.json`):**
-  - `FLOWLENS_ENDPOINT` uses a separate per-window random RAM token (`hookToken`), never `~/.flowlens/secret`.
+  - `FLOWLENS_ENDPOINT` uses a separate random per-project token (`hookToken`) kept in the OS keychain, so open terminals keep working after a reload. It is never `~/.flowlens/secret`.
+  - `~/.flowlens/windows/*.json` holds a short SHA-256 fingerprint of that token, so the recorder can find its own window if the port moved.
   - `esbuild.mjs` embeds the build-time SHA-256 hash of `FlowLens.StartupHook.dll` (`__HOOK_SHA256__`), and `autoAttach` verifies the DLL on disk before setting `DOTNET_STARTUP_HOOKS`.
 
 ### 14. Enterprise AI governance (`ai.allowRun`, cross-window `ai.enabled`, clipboard consent)
@@ -199,7 +200,7 @@ This document lists every security weakness found during the FlowLens audit (Cri
 - **Untrusted workspaces**: Claude setup, MCP config copy, Ask AI and token actions blocked; breakpoints limited to workspace files; corrupt `~/.claude.json` is never overwritten.
 - **Test runner**: 30 s timeout, 2 MB response cap, strict localhost URL parsing, escaped .NET snippet.
 - **Browser view**: diagram page binds `127.0.0.1` only, secret path, Host/Origin must be this computer, full token is never sent to the browser, `token:reveal` from the browser is ignored.
-- **Happy paths**: the FlowLens skill tests localhost only, never prints the token, and asks the user only when a value cannot be guessed. Clicking a step uses the same localhost Run path as ▶ Run.
+- **Happy paths**: the FlowLens skill tests localhost only, never prints the token, and asks the user only when a value cannot be guessed. The agent may read the workspace Graphify map through `flowlens_code_map` and save the list with `flowlens_set_happy_paths` (known endpoints only). Clicking a step uses the same localhost Run path as ▶ Run.
 - **Peers**: `~/.flowlens/secret` format validated; peer span pulls capped and filtered to requested ids.
 - **.NET hook**: `http` only, no CR/LF in path, credentials stripped from `url.full`, bounded queues.
 - **Visual Studio / JetBrains**: WebView navigation and message origin locked, UNC/traversal paths refused.

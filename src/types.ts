@@ -44,7 +44,10 @@ export type HistoryItem = {
   agent?: boolean;
 };
 export type TokenState = { preview?: string; exp?: number; full?: string }; // exp: ms since 1970; full only after "Show"
-export type HappyStep = { label: string; body: string; needs?: string; ok?: boolean; summary?: string };
+export type HappyStep = { label: string; body: string; path?: string; needs?: string; ok?: boolean; summary?: string };
+/** The agent's saved test: its Happy paths list and the requests it really sent. */
+export type TestPlan = { steps: HappyStep[]; runs: TestRequest[]; savedAt: number; fresh?: boolean };
+export type RecState = 'checking' | 'on' | 'off' | 'down';
 
 export type CallEdge = {
   from: string;
@@ -83,7 +86,8 @@ export type ToWebview =
   | ({ type: 'token:state' } & TokenState)
   | { type: 'endpoints'; list: { label: string; description: string; recent: boolean }[] } // for the endpoint search box
   | { type: 'history'; list: HistoryItem[] }
-  | { type: 'paths'; steps: HappyStep[] };
+  | { type: 'paths'; steps: HappyStep[]; rerun?: number; quiet?: boolean } // rerun: requests in the saved test plan
+  | { type: 'rec'; state: RecState; url: string };
 
 export type ToExtension =
   | { type: 'ready' }
@@ -106,6 +110,9 @@ export type ToExtension =
   | { type: 'paths:scan' }
   | { type: 'paths:run'; label: string }
   | { type: 'paths:ask' }
+  | { type: 'paths:open' }
+  | { type: 'plan:rerun' }
+  | { type: 'rec:check' }
   | { type: 'token:reveal' }
   | { type: 'copy'; text: string }
   | { type: 'setup:copy' }

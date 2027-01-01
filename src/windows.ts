@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -64,11 +64,13 @@ export const signReply = (data: unknown) => {
   return { sig: peerReplyProof(payload), payload };
 };
 
+let hookId: string | undefined;
 /** Tells other windows where this one records (`port` undefined = not recording) and whether it has the port for outside apps. */
-export function announce(port: number | undefined, outside: boolean) {
+export function announce(port: number | undefined, outside: boolean, hookToken?: string) {
+  if (hookToken) hookId = createHash('sha256').update(hookToken).digest('hex').slice(0, 16); // lets the .NET recorder find a moved port
   const file = join(dir('windows'), `${process.pid}.json`);
   if (!port) return rmSync(file, { force: true });
-  const entry = { pid: process.pid, name: vscode.workspace.name ?? 'window', port, outside, sig: peerProof(`${process.pid}:${port}`) };
+  const entry = { pid: process.pid, name: vscode.workspace.name ?? 'window', port, outside, hook: hookId, sig: peerProof(`${process.pid}:${port}`) };
   writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
   renameSync(`${file}.tmp`, file);
 }

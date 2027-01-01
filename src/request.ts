@@ -5,8 +5,8 @@ import { resolveEntry, type EntryPoint } from './entrypoints';
 import { clearRuns, saveRun } from './history';
 import { log } from './log';
 import { redactText, traces } from './otlp';
-import { inMemoryTest, timings, traceFlow } from './recording';
-import type { RunResult, SavedFlow, TestRequest, TokenState } from './types';
+import { attachState, inMemoryTest, timings, traceFlow } from './recording';
+import type { RecState, RunResult, SavedFlow, TestPlan, TestRequest, TokenState } from './types';
 import { pullSpans } from './windows';
 
 /** How a run talks to the editor: start recording, show the diagram, report the result and token in the Run bar. */
@@ -21,6 +21,7 @@ let last: TestRequest | undefined;
 const baselines = new Map<string, Map<string, number>>(); // endpoint → box name → avg ms of the previous run
 const TOKEN = 'flowlens.token'; // OS keychain: { token, savedAt }
 const KEY = 'flowlens.key'; // OS keychain: AES-256 key for SAVED
+const PLAN = 'flowlens.plan'; // workspace storage, encrypted: the agent's TestPlan
 const SAVED = 'flowlens.requests'; // workspace storage, encrypted: endpoint label → last request + result
 type Saved = Record<string, { request: TestRequest; result?: RunResult; savedAt: number }>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -106,11 +107,53 @@ export const recentLabels = async (ctx: vscode.ExtensionContext) =>
 /** Drops saved requests and the token once they are older than keepRequestsHours (run on load and hourly). */
 export const forgetExpired = async (ctx: vscode.ExtensionContext) => {
   await loadSaved(ctx);
+  await loadPlan(ctx);
   await getToken(ctx);
 };
 
+/** The agent's saved test plan: exact for keepRequestsHours, then with secrets removed for 30 days. */
+export async function loadPlan(ctx: vscode.ExtensionContext): Promise<TestPlan> {
+  const empty = { steps: [], runs: [], savedAt: 0 };
+  const raw = ctx.workspaceState.get<string>(PLAN);
+  if (!raw || vscode.workspace.isTrusted === false) return empty;
+  const plan = await unseal<TestPlan>(ctx, raw).catch(() => undefined);
+  const age = plan ? Date.now() - plan.savedAt : Infinity;
+  if (!plan || age > 30 * 86_400_000) {
+    await ctx.workspaceState.update(PLAN, undefined);
+    return empty;
+  }
+  if (age < keepMs()) return plan;
+  const scrub = <T extends { body: string }>(x: T, url = ''): T => {
+    const body = redactText(x.body);
+    return { ...x, body: body === x.body && redactText(url) === url ? body : '[redacted]' };
+  };
+  const clean: TestPlan = {
+    ...plan,
+    steps: plan.steps.map((s) => {
+      const c = scrub(s, s.path);
+      return c.body === '[redacted]' ? { ...c, body: '', needs: 'login details or other hidden values' } : c;
+    }),
+    runs: plan.runs.map((r) => scrub(r, r.url)).filter((r) => r.body !== '[redacted]'),
+  };
+  if (JSON.stringify(clean) !== JSON.stringify(plan)) await ctx.workspaceState.update(PLAN, await seal(ctx, clean));
+  return clean;
+}
+
+let planQueue: Promise<unknown> = Promise.resolve();
+/** Changes the saved plan one edit at a time, so parallel agent runs are all kept. */
+export function updatePlan(ctx: vscode.ExtensionContext, change: (p: TestPlan) => TestPlan) {
+  const next = planQueue.then(async () => {
+    const plan = { ...change(await loadPlan(ctx)), savedAt: Date.now() };
+    await ctx.workspaceState.update(PLAN, await seal(ctx, plan));
+    return plan;
+  });
+  planQueue = next.catch(() => {});
+  return next;
+}
+
 export async function forgetAll(ctx: vscode.ExtensionContext) {
   await ctx.workspaceState.update(SAVED, undefined);
+  await ctx.workspaceState.update(PLAN, undefined);
   await ctx.workspaceState.update('flowlens.baseUrl', undefined);
   await ctx.secrets.delete(TOKEN);
   await ctx.secrets.delete(KEY);
@@ -216,6 +259,12 @@ export async function guessBaseUrl(entry?: EntryPoint) {
   return 'http://localhost:5000';
 }
 
+/** Where the app runs: its launch settings, else the last address used. */
+export async function appUrl(ctx: vscode.ExtensionContext, entry?: EntryPoint) {
+  const guessed = await guessBaseUrl(entry);
+  return guessed !== 'http://localhost:5000' ? guessed : (ctx.workspaceState.get<string>('flowlens.baseUrl') ?? guessed);
+}
+
 export const isHttp = (e: EntryPoint) => /^(GET|POST|PUT|DELETE|PATCH|HEAD) \//.test(e.label);
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', 'host.docker.internal']);
 const ALLOWED_VERBS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
@@ -236,9 +285,7 @@ export async function targetFor(ctx: vscode.ExtensionContext, entry: EntryPoint)
   const saved = (await loadSaved(ctx))[entry.label];
   if (saved) return { request: saved.request, result: saved.result };
   const [verb, route] = entry.label.split(' ');
-  const guessed = await guessBaseUrl(entry);
-  const last = ctx.workspaceState.get<string>('flowlens.baseUrl');
-  const base = guessed !== 'http://localhost:5000' ? guessed : (last ?? guessed);
+  const base = await appUrl(ctx, entry);
   const body = /^(POST|PUT|PATCH)$/.test(verb) ? await exampleBody(entry) : '';
   return { request: { label: entry.label, verb, url: base.replace(/\/$/, '') + route.replace(/\{[^}]+\}|:\w+/g, '1'), body, times: 1 } };
 }
@@ -314,6 +361,80 @@ export async function replay(ctx: vscode.ExtensionContext, ui: RunUi) {
 }
 
 const failed = (summary: string): RunResult => ({ summary, ok: false, body: '', headers: '', sent: '', recorded: false });
+
+/** Whether the app really sends recordings to FlowLens. */
+export const rec = { state: 'checking' as RecState, url: '', changed: () => {} };
+let recAt = 0;
+const setRec = (state: RecState, url: string) => {
+  recAt = Date.now();
+  if (rec.state === state && rec.url === url) return state;
+  Object.assign(rec, { state, url });
+  rec.changed();
+  return state;
+};
+
+/** One harmless GET to the app, with no login attached. False when nothing answers. */
+async function ping(origin: string, headers: Record<string, string> = {}) {
+  if (vscode.workspace.isTrusted === false || !parseLocal(origin)) return false;
+  const get = (o: string) => appFetch(`${o}/flowlens-check`, { headers, redirect: 'manual', signal: AbortSignal.timeout(4000) });
+  try {
+    const res = await get(origin).catch((e) => (origin.startsWith('https:') ? get(origin.replace('https:', 'http:')) : Promise.reject(e)));
+    await res.body?.cancel().catch(() => {});
+    return true;
+  } catch (e) {
+    return (e as Error).name === 'TimeoutError';
+  }
+}
+
+let checking: Promise<RecState> | undefined;
+/** Sends a traced request and waits for its recording (OpenTelemetry exporters batch up to 5 s). */
+export function checkRecording(url: string, ui: RunUi, wait = 6000): Promise<RecState> {
+  const origin = parseLocal(url)?.origin ?? url;
+  return (checking ??= (async () => {
+    setRec('checking', origin);
+    const traceId = randomBytes(16).toString('hex');
+    const listening = await ui.record();
+    if (!(await ping(origin, { traceparent: `00-${traceId}-${randomBytes(8).toString('hex')}-01` }))) return setRec('down', origin);
+    for (let waited = 0; listening && waited < wait && !traces.has(traceId); waited += 200) {
+      await sleep(200);
+      if (waited % 1000 === 800) await pullSpans([traceId]);
+    }
+    return setRec(traces.delete(traceId) ? 'on' : 'off', origin);
+  })().finally(() => (checking = undefined)));
+}
+
+let skipCheck = false; // user chose to test without recording this session
+export const skippedCheck = () => skipCheck;
+let asking: Promise<boolean> | undefined;
+/** Before an agent spends tokens: make sure recordings arrive, or let the user fix it or go on anyway. */
+export function ensureRecording(url: string, ui: RunUi, again = false): Promise<boolean> {
+  if (again) skipCheck = false;
+  if (skipCheck || (!again && rec.state === 'on' && rec.url === parseLocal(url)?.origin && Date.now() - recAt < 60_000)) return Promise.resolve(true);
+  return (asking ??= (async () => {
+    for (;;) {
+      const state = await checkRecording(url, ui);
+      if (state === 'on') return true;
+      const fix = state === 'down' || attachState.on ? 'Open terminal' : 'Copy setup';
+      const pick = await vscode.window.showWarningMessage(
+        state === 'down' ? `FlowLens can't reach your app at ${rec.url}.` : `FlowLens isn't receiving recordings from ${rec.url}.`,
+        {
+          modal: true,
+          detail:
+            state === 'down'
+              ? 'Start your app, then check again.'
+              : `Tests would run, but you couldn't replay them or see where time goes. ${attachState.on ? 'Stop your app and start it again in a new terminal here (or press F5).' : 'Add the one-time recording setup to your app.'}`,
+        },
+        fix,
+        'Check again',
+        'Continue without recording',
+      );
+      if (pick === 'Check again') continue;
+      if (pick === 'Continue without recording') return (skipCheck = true);
+      if (pick) await vscode.commands.executeCommand(pick === 'Open terminal' ? 'workbench.action.terminal.new' : 'flowlens.copySetup');
+      return false;
+    }
+  })().finally(() => (asking = undefined)));
+}
 
 /** Sends the request `times` times with its own trace ids, waits for the recordings, opens the averaged flow. Every run lands in History. */
 export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: RunUi, agent = false) {
@@ -421,6 +542,7 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
 
   if (grabbed) ui.token();
   if (error) {
+    setRec('down', origin);
     const safeErr = redactText(error);
     log.error(`test request ${req.verb} ${logged} failed: ${safeErr}`);
     const unreachable = failed(`Couldn't reach ${origin} — is the app running? (${safeErr})`);
@@ -467,7 +589,15 @@ export async function run(ctx: vscode.ExtensionContext, req: TestRequest, ui: Ru
     created: createdHint(headers.split('\n')[0] ?? '', headers, body),
   };
   log.info(`test request ${req.verb} ${logged}: ${result.summary}, ${runs.length} recorded`);
+  if (ids.length) setRec(runs.length ? 'on' : 'off', origin);
   await storeSaved(ctx, { ...(await loadSaved(ctx)), [req.label]: { request: req, result, savedAt: Date.now() } });
+  if (agent && ids.length) {
+    const step = { ...req, times: 1 };
+    await updatePlan(ctx, (p) => {
+      const kept = p.fresh || Date.now() - p.savedAt > 3_600_000 ? [] : p.runs;
+      return { ...p, fresh: false, runs: [...kept, step].slice(0, 1000) };
+    }).catch((e) => log.warn(`saving the test plan failed: ${e}`));
+  }
   if (runs.length) {
     const flow = await traceFlow(runs, before);
     baselines.set(req.label, timings(flow));
